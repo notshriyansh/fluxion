@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -60,7 +61,7 @@ func (c *Client) Pull(
 		ctx,
 		http.MethodPost,
 		url,
-		[]byte(body),
+		bytes.NewReader([]byte(body)),
 	)
 	if err != nil {
 		return nil, 0, err

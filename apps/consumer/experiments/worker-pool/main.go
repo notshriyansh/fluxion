@@ -74,13 +74,21 @@ func main() {
 	const jobCount = 100
 	const workerCount = 2
 
+	ctx := context.Background()
+
 	for _, bufferSize := range []int{0, 5, 50} {
-		elapsed, blocked := run(workerCount, jobCount, bufferSize)
+		elapsed, blocked := run(
+			ctx,
+			workerCount,
+			jobCount,
+			bufferSize,
+		)
 
 		fmt.Printf(
-			"Workers: %2d | Buffer: %2d | Time: %v | Producer blocked: %v | Throughput: %.2f jobs/sec\n",
+			"Workers: %2d | Buffer: %2d | Jobs: %3d | Time: %v | Producer blocked: %v | Throughput: %.2f jobs/sec\n",
 			workerCount,
 			bufferSize,
+			jobCount,
 			elapsed,
 			blocked,
 			float64(jobCount)/elapsed.Seconds(),
