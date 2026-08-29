@@ -24,3 +24,5 @@ Thumbs.db
 # IDE
 .vscode/*
 !.vscode/extensions.json
+
+\set-env.ps1

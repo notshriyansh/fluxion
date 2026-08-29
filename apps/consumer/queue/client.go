@@ -3,6 +3,7 @@ package queue
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 )
@@ -11,7 +12,7 @@ type Message struct {
 	ID          string `json:"id"`
 	Body        string `json:"body"`
 	TimestampMs int64  `json:"timestamp_ms"`
-	Attempts    int    `json:"attempts"`
+	Attempts    int     `json:"attempts"`
 	LeaseID     string `json:"lease_id"`
 }
 
@@ -51,20 +52,27 @@ func (c *Client) Pull(
 		c.queueID,
 	)
 
-	body := fmt.Sprintf(
-		`{"batch_size":%d,"visibility_timeout_ms":%d}`,
-		batchSize,
-		visibilityTimeoutMs,
-	)
+	payload := struct {
+		BatchSize           int `json:"batch_size"`
+		VisibilityTimeoutMs int `json:"visibility_timeout_ms"`
+	}{
+		BatchSize:           batchSize,
+		VisibilityTimeoutMs: visibilityTimeoutMs,
+	}
+
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, 0, fmt.Errorf("marshal pull request: %w", err)
+	}
 
 	req, err := http.NewRequestWithContext(
 		ctx,
 		http.MethodPost,
 		url,
-		bytes.NewReader([]byte(body)),
+		bytes.NewReader(body),
 	)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, fmt.Errorf("create pull request: %w", err)
 	}
 
 	req.Header.Set("Authorization", "Bearer "+c.token)
@@ -72,7 +80,7 @@ func (c *Client) Pull(
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, fmt.Errorf("send pull request: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -85,7 +93,16 @@ func (c *Client) Pull(
 
 	var result PullResponse
 
-	_ = result
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil, 0, fmt.Errorf("decode pull response: %w", err)
+	}
 
-	return nil, 0, nil
+	if !result.Success {
+		return nil, 0, fmt.Errorf(
+			"queue pull failed: %v",
+			result.Errors,
+		)
+	}
+
+	return result.Result.Messages, result.Result.MessageBacklogCount, nil
 }
