@@ -46,4 +46,18 @@ func main() {
 
 		fmt.Printf("Body: %s\n\n", message.Body)
 	}
+
+	var leaseIDs []string
+
+	for _, message := range messages {
+		leaseIDs = append(leaseIDs, message.LeaseID)
+	}
+
+	if len(leaseIDs) > 0 {
+		if err := client.Ack(context.Background(), leaseIDs); err != nil {
+			log.Fatal(err)
+		}
+
+		fmt.Printf("ACKed %d message(s)\n", len(leaseIDs))
+	}
 }
