@@ -12,12 +12,12 @@ type Message struct {
 	ID          string `json:"id"`
 	Body        string `json:"body"`
 	TimestampMs int64  `json:"timestamp_ms"`
-	Attempts    int     `json:"attempts"`
+	Attempts    int    `json:"attempts"`
 	LeaseID     string `json:"lease_id"`
 }
 
 type PullResponse struct {
-	Success bool `json:"success"`
+	Success bool  `json:"success"`
 	Errors  []any `json:"errors"`
 	Result  struct {
 		MessageBacklogCount int       `json:"message_backlog_count"`
@@ -107,9 +107,10 @@ func (c *Client) Pull(
 	return result.Result.Messages, result.Result.MessageBacklogCount, nil
 }
 
-func (c *Client) Ack(
+func (c *Client) Resolve(
 	ctx context.Context,
-	leaseIDs []string,
+	ackLeaseIDs []string,
+	retryLeaseIDs []string,
 ) error {
 	url := fmt.Sprintf(
 		"https://api.cloudflare.com/client/v4/accounts/%s/queues/%s/messages/ack",
@@ -117,27 +118,33 @@ func (c *Client) Ack(
 		c.queueID,
 	)
 
-	type ackMessage struct {
+	type lease struct {
 		LeaseID string `json:"lease_id"`
 	}
 
 	payload := struct {
-		Acks    []ackMessage `json:"acks"`
-		Retries []ackMessage `json:"retries"`
+		Acks    []lease `json:"acks"`
+		Retries []lease `json:"retries"`
 	}{
-		Acks:    make([]ackMessage, 0, len(leaseIDs)),
-		Retries: []ackMessage{},
+		Acks:    make([]lease, 0, len(ackLeaseIDs)),
+		Retries: make([]lease, 0, len(retryLeaseIDs)),
 	}
 
-	for _, leaseID := range leaseIDs {
-		payload.Acks = append(payload.Acks, ackMessage{
+	for _, leaseID := range ackLeaseIDs {
+		payload.Acks = append(payload.Acks, lease{
+			LeaseID: leaseID,
+		})
+	}
+
+	for _, leaseID := range retryLeaseIDs {
+		payload.Retries = append(payload.Retries, lease{
 			LeaseID: leaseID,
 		})
 	}
 
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return fmt.Errorf("marshal ack request: %w", err)
+		return fmt.Errorf("marshal resolve request: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(
@@ -147,7 +154,7 @@ func (c *Client) Ack(
 		bytes.NewReader(body),
 	)
 	if err != nil {
-		return fmt.Errorf("create ack request: %w", err)
+		return fmt.Errorf("create resolve request: %w", err)
 	}
 
 	req.Header.Set("Authorization", "Bearer "+c.token)
@@ -155,7 +162,7 @@ func (c *Client) Ack(
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("send ack request: %w", err)
+		return fmt.Errorf("send resolve request: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -167,13 +174,13 @@ func (c *Client) Ack(
 
 		if err := json.NewDecoder(resp.Body).Decode(&errorBody); err != nil {
 			return fmt.Errorf(
-				"queue ack returned status %d",
+				"queue resolve returned status %d",
 				resp.StatusCode,
 			)
 		}
 
 		return fmt.Errorf(
-			"queue ack returned status %d: %v",
+			"queue resolve returned status %d: %v",
 			resp.StatusCode,
 			errorBody.Errors,
 		)
@@ -185,12 +192,12 @@ func (c *Client) Ack(
 	}
 
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return fmt.Errorf("decode ack response: %w", err)
+		return fmt.Errorf("decode resolve response: %w", err)
 	}
 
 	if !result.Success {
 		return fmt.Errorf(
-			"queue ack failed: %v",
+			"queue resolve failed: %v",
 			result.Errors,
 		)
 	}

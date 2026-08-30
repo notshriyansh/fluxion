@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 
 	"github.com/notshriyansh/fluxion/consumer/queue"
 )
@@ -47,17 +48,40 @@ func main() {
 		fmt.Printf("Body: %s\n\n", message.Body)
 	}
 
-	var leaseIDs []string
+	var ackLeaseIDs []string
+	var retryLeaseIDs []string
 
 	for _, message := range messages {
-		leaseIDs = append(leaseIDs, message.LeaseID)
+		// Simulate processing:
+		//
+		// ack.test succeeds
+		// everything else is deliberately retried.
+		if message.Body != "" {
+			if messageBodyContainsAckTest(message.Body) {
+				ackLeaseIDs = append(ackLeaseIDs, message.LeaseID)
+			} else {
+				retryLeaseIDs = append(retryLeaseIDs, message.LeaseID)
+			}
+		}
 	}
 
-	if len(leaseIDs) > 0 {
-		if err := client.Ack(context.Background(), leaseIDs); err != nil {
+	if len(ackLeaseIDs) > 0 || len(retryLeaseIDs) > 0 {
+		if err := client.Resolve(
+			context.Background(),
+			ackLeaseIDs,
+			retryLeaseIDs,
+		); err != nil {
 			log.Fatal(err)
 		}
-
-		fmt.Printf("ACKed %d message(s)\n", len(leaseIDs))
 	}
+
+	fmt.Printf(
+		"Resolved: %d ACKed, %d retried\n",
+		len(ackLeaseIDs),
+		len(retryLeaseIDs),
+	)
+}
+
+func messageBodyContainsAckTest(body string) bool {
+	return strings.Contains(body, `"event":"ack.test"`)
 }
