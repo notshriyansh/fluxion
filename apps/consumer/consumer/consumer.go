@@ -32,6 +32,15 @@ func New(
 	}
 }
 
+type job struct {
+	message queue.Message
+}
+
+type result struct {
+	leaseID string
+	err     error
+}
+
 func (c *Consumer) Run(ctx context.Context) error {
 	log.Printf(
 		"consumer starting: workers=%d batch_size=%d",
@@ -39,6 +48,71 @@ func (c *Consumer) Run(ctx context.Context) error {
 		c.batchSize,
 	)
 
+	jobs := make(chan job, c.workers*c.batchSize)
+	results := make(chan result, c.workers*c.batchSize)
+
+	var wg sync.WaitGroup
+
+	wg.Add(c.workers)
+
+	for i := 0; i < c.workers; i++ {
+		go c.worker(ctx, jobs, results, &wg)
+	}
+
+	err := c.poll(ctx, jobs, results)
+
+	close(jobs)
+
+	wg.Wait()
+
+	close(results)
+
+	return err
+}
+
+func (c *Consumer) worker(
+	ctx context.Context,
+	jobs <-chan job,
+	results chan<- result,
+	wg *sync.WaitGroup,
+) {
+	defer wg.Done()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+
+		case currentJob, ok := <-jobs:
+			if !ok {
+				return
+			}
+
+			message := currentJob.message
+
+			event, err := processor.DecodeEvent(message.Body)
+
+			if err == nil {
+				err = c.processor.Process(ctx, event)
+			}
+
+			select {
+			case results <- result{
+				leaseID: message.LeaseID,
+				err:     err,
+			}:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+}
+
+func (c *Consumer) poll(
+	ctx context.Context,
+	jobs chan<- job,
+	results <-chan result,
+) error {
 	for {
 		select {
 		case <-ctx.Done():
@@ -69,97 +143,59 @@ func (c *Consumer) Run(ctx context.Context) error {
 			continue
 		}
 
-		if err := c.processBatch(ctx, messages); err != nil {
+		for _, message := range messages {
+			select {
+			case jobs <- job{message: message}:
+
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+
+		if err := c.resolveBatch(
+			ctx,
+			len(messages),
+			results,
+		); err != nil {
 			return err
 		}
 	}
 }
 
-func (c *Consumer) processBatch(
+func (c *Consumer) resolveBatch(
 	ctx context.Context,
-	messages []queue.Message,
+	expected int,
+	results <-chan result,
 ) error {
-	type result struct {
-		leaseID string
-		err     error
-	}
-
-	jobs := make(chan queue.Message)
-	results := make(chan result, len(messages))
-
-	var wg sync.WaitGroup
-
-	workerCount := c.workers
-	if workerCount > len(messages) {
-		workerCount = len(messages)
-	}
-
-	wg.Add(workerCount)
-
-	for i := 0; i < workerCount; i++ {
-		go func() {
-			defer wg.Done()
-
-			for message := range jobs {
-				event, err := processor.DecodeEvent(message.Body)
-				if err != nil {
-					results <- result{
-						leaseID: message.LeaseID,
-						err:     err,
-					}
-					continue
-				}
-
-				err = c.processor.Process(ctx, event)
-
-				results <- result{
-					leaseID: message.LeaseID,
-					err:     err,
-				}
-			}
-		}()
-	}
-
-	for _, message := range messages {
-		select {
-		case <-ctx.Done():
-			close(jobs)
-			wg.Wait()
-			close(results)
-
-			return ctx.Err()
-
-		case jobs <- message:
-		}
-	}
-
-	close(jobs)
-	wg.Wait()
-	close(results)
-
 	var ackLeaseIDs []string
 	var retryLeaseIDs []string
 
-	for result := range results {
-		if result.err != nil {
-			log.Printf(
-				"message failed: lease=%s error=%v",
-				result.leaseID,
-				result.err,
-			)
+	for i := 0; i < expected; i++ {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
 
-			retryLeaseIDs = append(
-				retryLeaseIDs,
+		case result := <-results:
+			if result.err != nil {
+				log.Printf(
+					"message failed: lease=%s error=%v",
+					result.leaseID,
+					result.err,
+				)
+
+				retryLeaseIDs = append(
+					retryLeaseIDs,
+					result.leaseID,
+				)
+
+				continue
+			}
+
+			ackLeaseIDs = append(
+				ackLeaseIDs,
 				result.leaseID,
 			)
-
-			continue
 		}
-
-		ackLeaseIDs = append(
-			ackLeaseIDs,
-			result.leaseID,
-		)
 	}
 
 	if len(ackLeaseIDs) == 0 && len(retryLeaseIDs) == 0 {

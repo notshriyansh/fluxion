@@ -39,6 +39,10 @@ func (p *EventProcessor) Process(
 	case <-time.After(500 * time.Millisecond):
 	}
 
+	if event.Event == "failure.test" {
+		return fmt.Errorf("simulated processing failure")
+	}
+
 	fmt.Printf(
 		"finished event=%s user=%s\n",
 		event.Event,
