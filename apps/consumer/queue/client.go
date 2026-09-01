@@ -28,14 +28,21 @@ type PullResponse struct {
 type Client struct {
 	accountID string
 	queueID   string
+	dlqID     string
 	token     string
 	http      *http.Client
 }
 
-func NewClient(accountID, queueID, token string) *Client {
+func NewClient(
+	accountID string,
+	queueID string,
+	dlqID string,
+	token string,
+) *Client {
 	return &Client{
 		accountID: accountID,
 		queueID:   queueID,
+		dlqID:     dlqID,
 		token:     token,
 		http:      &http.Client{},
 	}
@@ -199,6 +206,81 @@ func (c *Client) Resolve(
 		return fmt.Errorf(
 			"queue resolve failed: %v",
 			result.Errors,
+		)
+	}
+
+	return nil
+}
+
+func (c *Client) SendToDLQ(
+	ctx context.Context,
+	message Message,
+) error {
+	url := fmt.Sprintf(
+		"https://api.cloudflare.com/client/v4/accounts/%s/queues/%s/messages",
+		c.accountID,
+		c.dlqID,
+	)
+
+	var messageBody json.RawMessage
+
+	if err := json.Unmarshal([]byte(message.Body), &messageBody); err != nil {
+		return fmt.Errorf("decode message body for DLQ: %w", err)
+	}
+
+	payload := struct {
+		Body json.RawMessage `json:"body"`
+	}{
+		Body: messageBody,
+	}
+
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("marshal DLQ message: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(
+		ctx,
+		http.MethodPost,
+		url,
+		bytes.NewReader(body),
+	)
+	if err != nil {
+		return fmt.Errorf("create DLQ request: %w", err)
+	}
+
+	req.Header.Set(
+		"Authorization",
+		"Bearer "+c.token,
+	)
+	req.Header.Set(
+		"Content-Type",
+		"application/json",
+	)
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("send DLQ request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var errorBody struct {
+			Success bool  `json:"success"`
+			Errors  []any `json:"errors"`
+		}
+
+		if err := json.NewDecoder(resp.Body).Decode(&errorBody); err != nil {
+			return fmt.Errorf(
+				"DLQ publish returned status %d",
+				resp.StatusCode,
+			)
+		}
+
+		return fmt.Errorf(
+			"DLQ publish returned status %d: %v",
+			resp.StatusCode,
+			errorBody.Errors,
 		)
 	}
 
