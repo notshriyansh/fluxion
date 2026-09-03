@@ -14,9 +14,8 @@ func main() {
 	accountID := os.Getenv("CLOUDFLARE_ACCOUNT_ID")
 	queueID := os.Getenv("CLOUDFLARE_QUEUE_ID")
 	token := os.Getenv("CLOUDFLARE_API_TOKEN")
-	dlqID := os.Getenv("CLOUDFLARE_DLQ_ID")
 
-	if accountID == "" || queueID == "" || token == "" || dlqID == "" {
+	if accountID == "" || queueID == "" || token == "" {
 		log.Fatal("missing Cloudflare environment variables")
 	}
 
@@ -24,7 +23,6 @@ func main() {
 		accountID,
 		queueID,
 		token,
-		dlqID,
 	)
 
 	messages, backlog, err := client.Pull(
