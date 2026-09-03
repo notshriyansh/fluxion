@@ -11,6 +11,10 @@ import (
 	"github.com/notshriyansh/fluxion/consumer/queue"
 )
 
+const (
+	visibilityTimeoutMs = 30_000
+)
+
 type Consumer struct {
 	queue     *queue.Client
 	processor processor.Processor
@@ -37,7 +41,7 @@ type job struct {
 }
 
 type result struct {
-	leaseID string
+	message queue.Message
 	err     error
 }
 
@@ -98,7 +102,7 @@ func (c *Consumer) worker(
 
 			select {
 			case results <- result{
-				leaseID: message.LeaseID,
+				message: message,
 				err:     err,
 			}:
 			case <-ctx.Done():
@@ -124,7 +128,7 @@ func (c *Consumer) poll(
 		messages, backlog, err := c.queue.Pull(
 			ctx,
 			c.batchSize,
-			30_000,
+			visibilityTimeoutMs,
 		)
 		if err != nil {
 			return fmt.Errorf("pull messages: %w", err)
@@ -176,16 +180,19 @@ func (c *Consumer) resolveBatch(
 			return ctx.Err()
 
 		case result := <-results:
+			message := result.message
+
 			if result.err != nil {
 				log.Printf(
-					"message failed: lease=%s error=%v",
-					result.leaseID,
+					"message failed: id=%s attempts=%d error=%v",
+					message.ID,
+					message.Attempts,
 					result.err,
 				)
 
 				retryLeaseIDs = append(
 					retryLeaseIDs,
-					result.leaseID,
+					message.LeaseID,
 				)
 
 				continue
@@ -193,7 +200,7 @@ func (c *Consumer) resolveBatch(
 
 			ackLeaseIDs = append(
 				ackLeaseIDs,
-				result.leaseID,
+				message.LeaseID,
 			)
 		}
 	}
