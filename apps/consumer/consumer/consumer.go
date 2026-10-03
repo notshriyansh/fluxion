@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/notshriyansh/fluxion/consumer/idempotency"
 	"github.com/notshriyansh/fluxion/consumer/processor"
 	"github.com/notshriyansh/fluxion/consumer/queue"
 )
@@ -16,23 +17,26 @@ const (
 )
 
 type Consumer struct {
-	queue     *queue.Client
-	processor processor.Processor
-	workers   int
-	batchSize int
+	queue       *queue.Client
+	processor   processor.Processor
+	idempotency idempotency.Store
+	workers     int
+	batchSize   int
 }
 
 func New(
 	queueClient *queue.Client,
 	eventProcessor processor.Processor,
+	idempotencyStore idempotency.Store,
 	workers int,
 	batchSize int,
 ) *Consumer {
 	return &Consumer{
-		queue:     queueClient,
-		processor: eventProcessor,
-		workers:   workers,
-		batchSize: batchSize,
+		queue:       queueClient,
+		processor:   eventProcessor,
+		idempotency: idempotencyStore,
+		workers:     workers,
+		batchSize:   batchSize,
 	}
 }
 
@@ -97,7 +101,41 @@ func (c *Consumer) worker(
 			event, err := processor.DecodeEvent(message.Body)
 
 			if err == nil {
-				err = c.processor.Process(ctx, event)
+				result, storeErr := c.idempotency.TryStart(
+					ctx,
+					event.ID,
+				)
+
+				if storeErr != nil {
+					err = fmt.Errorf(
+						"check idempotency: %w",
+						storeErr,
+					)
+				} else {
+					switch result {
+					case idempotency.AlreadyCompleted:
+						log.Printf(
+							"skipping completed event: event_id=%s",
+							event.ID,
+						)
+
+					case idempotency.AlreadyProcessing:
+						err = fmt.Errorf(
+							"event already processing: event_id=%s",
+							event.ID,
+						)
+
+					case idempotency.Started:
+						err = c.processor.Process(ctx, event)
+
+						if err == nil {
+							err = c.idempotency.MarkCompleted(
+								ctx,
+								event.ID,
+							)
+						}
+					}
+				}
 			}
 
 			select {

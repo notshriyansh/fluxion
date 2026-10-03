@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"github.com/notshriyansh/fluxion/consumer/consumer"
+	"github.com/notshriyansh/fluxion/consumer/idempotency"
 	"github.com/notshriyansh/fluxion/consumer/processor"
 	"github.com/notshriyansh/fluxion/consumer/queue"
 )
@@ -31,9 +32,12 @@ func main() {
 
 	eventProcessor := processor.NewEventProcessor()
 
+	idempotencyStore := idempotency.NewMemoryStore()
+
 	eventConsumer := consumer.New(
 		queueClient,
 		eventProcessor,
+		idempotencyStore,
 		10,
 		10,
 	)
