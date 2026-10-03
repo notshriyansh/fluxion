@@ -4,6 +4,12 @@ type Bindings = {
 	EVENTS_QUEUE: Queue;
 };
 
+type EventPayload = {
+	id?: string;
+	event: string;
+	userId: string;
+};
+
 const app = new Hono<{ Bindings: Bindings }>();
 
 app.get('/health', (c) => {
@@ -13,13 +19,22 @@ app.get('/health', (c) => {
 });
 
 app.post('/v1/events', async (c) => {
-	const body = await c.req.json();
+	const body = await c.req.json<EventPayload>();
 
-	await c.env.EVENTS_QUEUE.send(body);
+	const eventId = body.id ?? `evt_${crypto.randomUUID()}`;
+
+	const event = {
+		id: eventId,
+		event: body.event,
+		userId: body.userId,
+	};
+
+	await c.env.EVENTS_QUEUE.send(event);
 
 	return c.json(
 		{
 			status: 'accepted',
+			eventId,
 		},
 		202,
 	);

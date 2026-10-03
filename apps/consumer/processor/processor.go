@@ -8,6 +8,7 @@ import (
 )
 
 type Event struct {
+	ID     string `json:"id"`
 	Event  string `json:"event"`
 	UserID string `json:"userId"`
 }
@@ -27,7 +28,8 @@ func (p *EventProcessor) Process(
 	event Event,
 ) error {
 	fmt.Printf(
-		"processing event=%s user=%s\n",
+		"processing event_id=%s event=%s user=%s\n",
+		event.ID,
 		event.Event,
 		event.UserID,
 	)
@@ -44,7 +46,8 @@ func (p *EventProcessor) Process(
 	}
 
 	fmt.Printf(
-		"finished event=%s user=%s\n",
+		"finished event_id=%s event=%s user=%s\n",
+		event.ID,
 		event.Event,
 		event.UserID,
 	)
@@ -57,6 +60,10 @@ func DecodeEvent(body string) (Event, error) {
 
 	if err := json.Unmarshal([]byte(body), &event); err != nil {
 		return Event{}, fmt.Errorf("decode event: %w", err)
+	}
+
+	if event.ID == "" {
+		return Event{}, fmt.Errorf("event id is required")
 	}
 
 	if event.Event == "" {
