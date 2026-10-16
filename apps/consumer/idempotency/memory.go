@@ -59,3 +59,23 @@ func (s *MemoryStore) MarkCompleted(
 
 	return nil
 }
+
+func (s *MemoryStore) Release(
+	ctx context.Context,
+	eventID string,
+) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.states[eventID] == AlreadyProcessing {
+		delete(s.states, eventID)
+	}
+
+	return nil
+}

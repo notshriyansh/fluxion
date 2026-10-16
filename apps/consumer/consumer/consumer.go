@@ -101,7 +101,7 @@ func (c *Consumer) worker(
 			event, err := processor.DecodeEvent(message.Body)
 
 			if err == nil {
-				result, storeErr := c.idempotency.TryStart(
+				startResult, storeErr := c.idempotency.TryStart(
 					ctx,
 					event.ID,
 				)
@@ -112,7 +112,7 @@ func (c *Consumer) worker(
 						storeErr,
 					)
 				} else {
-					switch result {
+					switch startResult {
 					case idempotency.AlreadyCompleted:
 						log.Printf(
 							"skipping completed event: event_id=%s",
@@ -128,12 +128,42 @@ func (c *Consumer) worker(
 					case idempotency.Started:
 						err = c.processor.Process(ctx, event)
 
-						if err == nil {
+						if err != nil {
+							if releaseErr := c.idempotency.Release(
+								ctx,
+								event.ID,
+							); releaseErr != nil {
+								err = fmt.Errorf(
+									"%w; release idempotency claim: %v",
+									err,
+									releaseErr,
+								)
+							}
+						} else {
 							err = c.idempotency.MarkCompleted(
 								ctx,
 								event.ID,
 							)
+
+							if err != nil {
+								if releaseErr := c.idempotency.Release(
+									ctx,
+									event.ID,
+								); releaseErr != nil {
+									err = fmt.Errorf(
+										"%w; release idempotency claim: %v",
+										err,
+										releaseErr,
+									)
+								}
+							}
 						}
+
+					default:
+						err = fmt.Errorf(
+							"unexpected idempotency result: %d",
+							startResult,
+						)
 					}
 				}
 			}

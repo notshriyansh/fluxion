@@ -115,3 +115,28 @@ func TestMemoryStoreRespectsContextCancellation(t *testing.T) {
 		t.Fatal("expected MarkCompleted to return context error")
 	}
 }
+
+func TestMemoryStoreAllowsRetryAfterRelease(t *testing.T) {
+	store := NewMemoryStore()
+	ctx := context.Background()
+
+	first, err := store.TryStart(ctx, "evt_123")
+	if err != nil {
+		t.Fatalf("first TryStart failed: %v", err)
+	}
+	if first != Started {
+		t.Fatalf("expected Started, got %v", first)
+	}
+
+	if err := store.Release(ctx, "evt_123"); err != nil {
+		t.Fatalf("Release failed: %v", err)
+	}
+
+	retry, err := store.TryStart(ctx, "evt_123")
+	if err != nil {
+		t.Fatalf("retry TryStart failed: %v", err)
+	}
+	if retry != Started {
+		t.Fatalf("expected retry to return Started, got %v", retry)
+	}
+}
