@@ -2,60 +2,114 @@ package idempotency
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
 	"sync"
+	"time"
 )
 
-type MemoryStore struct {
-	mu     sync.Mutex
-	states map[string]StartResult
+const defaultLeaseDuration = 30 * time.Second
+
+type memoryEntry struct {
+	status     StartResult
+	token      string
+	leaseUntil time.Time
 }
 
-func NewMemoryStore() *MemoryStore {
-	return &MemoryStore{
-		states: make(map[string]StartResult),
+type MemoryStore struct {
+	mu            sync.Mutex
+	states        map[string]memoryEntry
+	leaseDuration time.Duration
+}
+
+func NewMemoryStore(leaseDurations ...time.Duration) *MemoryStore {
+	leaseDuration := defaultLeaseDuration
+	if len(leaseDurations) > 0 && leaseDurations[0] > 0 {
+		leaseDuration = leaseDurations[0]
 	}
+
+	return &MemoryStore{
+		states:        make(map[string]memoryEntry),
+		leaseDuration: leaseDuration,
+	}
+}
+
+func newClaimToken() (string, error) {
+	var tokenBytes [32]byte
+	if _, err := rand.Read(tokenBytes[:]); err != nil {
+		return "", fmt.Errorf("generate claim token: %w", err)
+	}
+
+	return hex.EncodeToString(tokenBytes[:]), nil
 }
 
 func (s *MemoryStore) TryStart(
 	ctx context.Context,
 	eventID string,
-) (StartResult, error) {
-	select {
-	case <-ctx.Done():
-		return 0, ctx.Err()
-	default:
+) (Claim, error) {
+	if err := ctx.Err(); err != nil {
+		return Claim{}, err
+	}
+	if eventID == "" {
+		return Claim{}, fmt.Errorf("event ID must not be empty")
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	switch s.states[eventID] {
-	case AlreadyCompleted:
-		return AlreadyCompleted, nil
+	now := time.Now()
 
-	case AlreadyProcessing:
-		return AlreadyProcessing, nil
+	if entry, exists := s.states[eventID]; exists {
+		if entry.status == AlreadyCompleted {
+			return Claim{Status: AlreadyCompleted}, nil
+		}
 
-	default:
-		s.states[eventID] = AlreadyProcessing
-		return Started, nil
+		if entry.status == AlreadyProcessing && now.Before(entry.leaseUntil) {
+			return Claim{Status: AlreadyProcessing}, nil
+		}
 	}
+
+	token, err := newClaimToken()
+	if err != nil {
+		return Claim{}, err
+	}
+
+	s.states[eventID] = memoryEntry{
+		status:     AlreadyProcessing,
+		token:      token,
+		leaseUntil: now.Add(s.leaseDuration),
+	}
+
+	return Claim{
+		Status: Started,
+		Token:  token,
+	}, nil
 }
 
 func (s *MemoryStore) MarkCompleted(
 	ctx context.Context,
 	eventID string,
+	token string,
 ) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.states[eventID] = AlreadyCompleted
+	entry, exists := s.states[eventID]
+	if !exists ||
+		entry.status != AlreadyProcessing ||
+		entry.token != token ||
+		!time.Now().Before(entry.leaseUntil) {
+		return ErrStaleClaim
+	}
+
+	s.states[eventID] = memoryEntry{
+		status: AlreadyCompleted,
+	}
 
 	return nil
 }
@@ -63,19 +117,23 @@ func (s *MemoryStore) MarkCompleted(
 func (s *MemoryStore) Release(
 	ctx context.Context,
 	eventID string,
+	token string,
 ) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.states[eventID] == AlreadyProcessing {
-		delete(s.states, eventID)
+	entry, exists := s.states[eventID]
+	if !exists ||
+		entry.status != AlreadyProcessing ||
+		entry.token != token ||
+		!time.Now().Before(entry.leaseUntil) {
+		return ErrStaleClaim
 	}
 
+	delete(s.states, eventID)
 	return nil
 }

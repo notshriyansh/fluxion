@@ -12,9 +12,7 @@ import (
 	"github.com/notshriyansh/fluxion/consumer/queue"
 )
 
-const (
-	visibilityTimeoutMs = 30_000
-)
+const visibilityTimeoutMs = 30_000
 
 type queueAPI interface {
 	Pull(
@@ -74,7 +72,6 @@ func (c *Consumer) Run(ctx context.Context) error {
 	results := make(chan result, c.workers*c.batchSize)
 
 	var wg sync.WaitGroup
-
 	wg.Add(c.workers)
 
 	for i := 0; i < c.workers; i++ {
@@ -84,9 +81,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 	err := c.poll(ctx, jobs, results)
 
 	close(jobs)
-
 	wg.Wait()
-
 	close(results)
 
 	return err
@@ -111,22 +106,15 @@ func (c *Consumer) worker(
 			}
 
 			message := currentJob.message
-
 			event, err := processor.DecodeEvent(message.Body)
 
 			if err == nil {
-				startResult, storeErr := c.idempotency.TryStart(
-					ctx,
-					event.ID,
-				)
+				claim, storeErr := c.idempotency.TryStart(ctx, event.ID)
 
 				if storeErr != nil {
-					err = fmt.Errorf(
-						"check idempotency: %w",
-						storeErr,
-					)
+					err = fmt.Errorf("check idempotency: %w", storeErr)
 				} else {
-					switch startResult {
+					switch claim.Status {
 					case idempotency.AlreadyCompleted:
 						log.Printf(
 							"skipping completed event: event_id=%s",
@@ -146,6 +134,7 @@ func (c *Consumer) worker(
 							if releaseErr := c.idempotency.Release(
 								ctx,
 								event.ID,
+								claim.Token,
 							); releaseErr != nil {
 								err = fmt.Errorf(
 									"%w; release idempotency claim: %v",
@@ -154,29 +143,19 @@ func (c *Consumer) worker(
 								)
 							}
 						} else {
+							// Do not release the claim if completion recording
+							// fails: processing may already have had side effects.
 							err = c.idempotency.MarkCompleted(
 								ctx,
 								event.ID,
+								claim.Token,
 							)
-
-							if err != nil {
-								if releaseErr := c.idempotency.Release(
-									ctx,
-									event.ID,
-								); releaseErr != nil {
-									err = fmt.Errorf(
-										"%w; release idempotency claim: %v",
-										err,
-										releaseErr,
-									)
-								}
-							}
 						}
 
 					default:
 						err = fmt.Errorf(
 							"unexpected idempotency result: %d",
-							startResult,
+							claim.Status,
 						)
 					}
 				}
@@ -203,7 +182,6 @@ func (c *Consumer) poll(
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-
 		default:
 		}
 
@@ -222,8 +200,7 @@ func (c *Consumer) poll(
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-
-			case <-time.After(1 * time.Second):
+			case <-time.After(time.Second):
 			}
 
 			continue
@@ -232,17 +209,12 @@ func (c *Consumer) poll(
 		for _, message := range messages {
 			select {
 			case jobs <- job{message: message}:
-
 			case <-ctx.Done():
 				return ctx.Err()
 			}
 		}
 
-		if err := c.resolveBatch(
-			ctx,
-			len(messages),
-			results,
-		); err != nil {
+		if err := c.resolveBatch(ctx, len(messages), results); err != nil {
 			return err
 		}
 	}
@@ -261,29 +233,22 @@ func (c *Consumer) resolveBatch(
 		case <-ctx.Done():
 			return ctx.Err()
 
-		case result := <-results:
-			message := result.message
+		case workerResult := <-results:
+			message := workerResult.message
 
-			if result.err != nil {
+			if workerResult.err != nil {
 				log.Printf(
 					"message failed: id=%s attempts=%d error=%v",
 					message.ID,
 					message.Attempts,
-					result.err,
+					workerResult.err,
 				)
 
-				retryLeaseIDs = append(
-					retryLeaseIDs,
-					message.LeaseID,
-				)
-
+				retryLeaseIDs = append(retryLeaseIDs, message.LeaseID)
 				continue
 			}
 
-			ackLeaseIDs = append(
-				ackLeaseIDs,
-				message.LeaseID,
-			)
+			ackLeaseIDs = append(ackLeaseIDs, message.LeaseID)
 		}
 	}
 
@@ -291,11 +256,7 @@ func (c *Consumer) resolveBatch(
 		return nil
 	}
 
-	if err := c.queue.Resolve(
-		ctx,
-		ackLeaseIDs,
-		retryLeaseIDs,
-	); err != nil {
+	if err := c.queue.Resolve(ctx, ackLeaseIDs, retryLeaseIDs); err != nil {
 		return fmt.Errorf("resolve messages: %w", err)
 	}
 
