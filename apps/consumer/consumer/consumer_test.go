@@ -2,6 +2,7 @@ package consumer
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,10 @@ type blockingProcessor struct {
 	calls   atomic.Int32
 	started chan struct{}
 	release chan struct{}
+}
+
+type failOnceProcessor struct {
+	calls atomic.Int32
 }
 
 func (p *recordingProcessor) Process(
@@ -197,5 +202,80 @@ func TestConcurrentDuplicateIsNotProcessedTwice(t *testing.T) {
 
 	if got := eventProcessor.calls.Load(); got != 1 {
 		t.Fatalf("expected processor to run once, got %d calls", got)
+	}
+}
+
+func (p *failOnceProcessor) Process(
+	ctx context.Context,
+	event processor.Event,
+) error {
+	if p.calls.Add(1) == 1 {
+		return fmt.Errorf("simulated transient failure")
+	}
+
+	return nil
+}
+
+func TestWorkerReleasesClaimAfterFailure(t *testing.T) {
+	eventBody := `{
+		"id": "evt_retry_123",
+		"event": "user.created",
+		"userId": "user-123"
+	}`
+
+	message := queue.Message{
+		ID:      "queue-message-retry",
+		Body:    eventBody,
+		LeaseID: "lease-retry",
+	}
+
+	eventProcessor := &failOnceProcessor{}
+	store := idempotency.NewMemoryStore()
+
+	c := &Consumer{
+		processor:   eventProcessor,
+		idempotency: store,
+	}
+
+	jobs := make(chan job, 2)
+	results := make(chan result, 2)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+
+	go c.worker(
+		context.Background(),
+		jobs,
+		results,
+		&wg,
+	)
+
+	jobs <- job{message: message}
+	first := <-results
+
+	if first.err == nil {
+		t.Fatal("expected first processing attempt to fail")
+	}
+
+	jobs <- job{message: message}
+	second := <-results
+
+	if second.err != nil {
+		t.Fatalf("expected retry to succeed, got: %v", second.err)
+	}
+
+	jobs <- job{message: message}
+	third := <-results
+
+	if third.err != nil {
+		t.Fatalf("expected completed duplicate to be skipped, got: %v", third.err)
+	}
+
+	close(jobs)
+	wg.Wait()
+	close(results)
+
+	if got := eventProcessor.calls.Load(); got != 2 {
+		t.Fatalf("expected processor to run twice, got %d calls", got)
 	}
 }
