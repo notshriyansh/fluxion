@@ -2,7 +2,9 @@ package consumer
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +28,12 @@ type blockingProcessor struct {
 
 type failOnceProcessor struct {
 	calls atomic.Int32
+}
+
+type fakeQueue struct {
+	ackLeaseIDs   []string
+	retryLeaseIDs []string
+	resolveErr    error
 }
 
 func (p *recordingProcessor) Process(
@@ -277,5 +285,84 @@ func TestWorkerReleasesClaimAfterFailure(t *testing.T) {
 
 	if got := eventProcessor.calls.Load(); got != 2 {
 		t.Fatalf("expected processor to run twice, got %d calls", got)
+	}
+}
+
+func (q *fakeQueue) Pull(
+	ctx context.Context,
+	batchSize int,
+	visibilityTimeoutMs int,
+) ([]queue.Message, int, error) {
+	return nil, 0, nil
+}
+
+func (q *fakeQueue) Resolve(
+	ctx context.Context,
+	ackLeaseIDs []string,
+	retryLeaseIDs []string,
+) error {
+	q.ackLeaseIDs = append([]string(nil), ackLeaseIDs...)
+	q.retryLeaseIDs = append([]string(nil), retryLeaseIDs...)
+	return q.resolveErr
+}
+
+func TestResolveBatchSeparatesAcksAndRetries(t *testing.T) {
+	fake := &fakeQueue{}
+	c := &Consumer{queue: fake}
+
+	results := make(chan result, 3)
+	results <- result{
+		message: queue.Message{ID: "msg-success", LeaseID: "lease-success"},
+	}
+	results <- result{
+		message: queue.Message{ID: "msg-failed", LeaseID: "lease-failed"},
+		err:     errors.New("simulated processing failure"),
+	}
+	results <- result{
+		message: queue.Message{ID: "msg-duplicate", LeaseID: "lease-duplicate"},
+	}
+
+	if err := c.resolveBatch(context.Background(), 3, results); err != nil {
+		t.Fatalf("resolveBatch returned an unexpected error: %v", err)
+	}
+
+	sort.Strings(fake.ackLeaseIDs)
+	sort.Strings(fake.retryLeaseIDs)
+
+	expectedAcks := []string{"lease-duplicate", "lease-success"}
+	expectedRetries := []string{"lease-failed"}
+
+	if len(fake.ackLeaseIDs) != len(expectedAcks) {
+		t.Fatalf("expected ACKs %v, got %v", expectedAcks, fake.ackLeaseIDs)
+	}
+	for i := range expectedAcks {
+		if fake.ackLeaseIDs[i] != expectedAcks[i] {
+			t.Fatalf("expected ACKs %v, got %v", expectedAcks, fake.ackLeaseIDs)
+		}
+	}
+
+	if len(fake.retryLeaseIDs) != len(expectedRetries) {
+		t.Fatalf("expected retries %v, got %v", expectedRetries, fake.retryLeaseIDs)
+	}
+	for i := range expectedRetries {
+		if fake.retryLeaseIDs[i] != expectedRetries[i] {
+			t.Fatalf("expected retries %v, got %v", expectedRetries, fake.retryLeaseIDs)
+		}
+	}
+}
+
+func TestResolveBatchReturnsQueueResolutionError(t *testing.T) {
+	resolveErr := errors.New("simulated queue API failure")
+	fake := &fakeQueue{resolveErr: resolveErr}
+	c := &Consumer{queue: fake}
+
+	results := make(chan result, 1)
+	results <- result{
+		message: queue.Message{ID: "msg-success", LeaseID: "lease-success"},
+	}
+
+	err := c.resolveBatch(context.Background(), 1, results)
+	if !errors.Is(err, resolveErr) {
+		t.Fatalf("expected wrapped resolution error %v, got %v", resolveErr, err)
 	}
 }

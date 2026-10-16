@@ -16,8 +16,22 @@ const (
 	visibilityTimeoutMs = 30_000
 )
 
+type queueAPI interface {
+	Pull(
+		ctx context.Context,
+		batchSize int,
+		visibilityTimeoutMs int,
+	) ([]queue.Message, int, error)
+
+	Resolve(
+		ctx context.Context,
+		ackLeaseIDs []string,
+		retryLeaseIDs []string,
+	) error
+}
+
 type Consumer struct {
-	queue       *queue.Client
+	queue       queueAPI
 	processor   processor.Processor
 	idempotency idempotency.Store
 	workers     int
@@ -25,7 +39,7 @@ type Consumer struct {
 }
 
 func New(
-	queueClient *queue.Client,
+	queueClient queueAPI,
 	eventProcessor processor.Processor,
 	idempotencyStore idempotency.Store,
 	workers int,
