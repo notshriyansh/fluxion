@@ -1,0 +1,16 @@
+services:
+  postgres:
+    image: postgres:18
+    container_name: fluxion-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: fluxion
+      POSTGRES_USER: fluxion
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in your environment}
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - fluxion-postgres-data:/var/lib/postgresql
+
+volumes:
+  fluxion-postgres-data:
