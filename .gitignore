@@ -26,3 +26,5 @@ Thumbs.db
 !.vscode/extensions.json
 
 \set-env.ps1
+
+apps/consumer/fluxion-consumer.exe
