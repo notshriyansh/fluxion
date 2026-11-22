@@ -231,3 +231,45 @@ func (s *PostgresStore) Release(
 }
 
 var _ Store = (*PostgresStore)(nil)
+
+func (s *PostgresStore) Renew(
+	ctx context.Context,
+	eventID string,
+	token string,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if eventID == "" || token == "" {
+		return ErrStaleClaim
+	}
+
+	tag, err := s.pool.Exec(
+		ctx,
+		`
+        UPDATE event_idempotency
+        SET lease_until = NOW() + ($3 * INTERVAL '1 millisecond')
+        WHERE event_id = $1
+          AND status = 'PROCESSING'
+          AND claim_token = $2
+          AND lease_until > NOW()
+        `,
+		eventID,
+		token,
+		s.leaseDuration.Milliseconds(),
+	)
+	if err != nil {
+		return fmt.Errorf("renew idempotency claim: %w", err)
+	}
+
+	if tag.RowsAffected() != 1 {
+		return ErrStaleClaim
+	}
+
+	return nil
+}
+
+func (s *PostgresStore) LeaseDuration() time.Duration {
+	return s.leaseDuration
+}

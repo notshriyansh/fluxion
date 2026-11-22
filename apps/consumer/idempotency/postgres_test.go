@@ -324,3 +324,70 @@ func TestPostgresStoreConstructor(t *testing.T) {
 
 	_ = fmt.Sprintf("%s", "constructor validation")
 }
+
+
+func TestPostgresStoreRenewsActiveClaim(t *testing.T) {
+    store, _, eventID := newTestPostgresStore(t, 2*time.Second)
+    ctx := context.Background()
+
+    claim, err := store.TryStart(ctx, eventID)
+    if err != nil {
+        t.Fatalf("TryStart: %v", err)
+    }
+
+    if claim.Status != Started {
+        t.Fatalf("expected Started, got %v", claim.Status)
+    }
+
+    time.Sleep(500 * time.Millisecond)
+
+    if err := store.Renew(ctx, eventID, claim.Token); err != nil {
+        t.Fatalf("Renew: %v", err)
+    }
+
+    time.Sleep(1700 * time.Millisecond)
+
+    result, err := store.TryStart(ctx, eventID)
+    if err != nil {
+        t.Fatalf("TryStart after renewal: %v", err)
+    }
+
+    if result.Status != AlreadyProcessing {
+        t.Fatalf(
+            "expected AlreadyProcessing after renewal, got %v",
+            result.Status,
+        )
+    }
+}
+
+
+func TestPostgresStoreRejectsRenewalAfterExpiry(t *testing.T) {
+    store, _, eventID := newTestPostgresStore(t, 100*time.Millisecond)
+    ctx := context.Background()
+
+    claim, err := store.TryStart(ctx, eventID)
+    if err != nil {
+        t.Fatalf("TryStart: %v", err)
+    }
+
+    time.Sleep(200 * time.Millisecond)
+
+    if err := store.Renew(ctx, eventID, claim.Token); !errors.Is(err, ErrStaleClaim) {
+        t.Fatalf("expected ErrStaleClaim, got %v", err)
+    }
+}
+
+
+func TestPostgresStoreRejectsRenewalWithWrongToken(t *testing.T) {
+    store, _, eventID := newTestPostgresStore(t, time.Second)
+    ctx := context.Background()
+
+    _, err := store.TryStart(ctx, eventID)
+    if err != nil {
+        t.Fatalf("TryStart: %v", err)
+    }
+
+    if err := store.Renew(ctx, eventID, "wrong-token"); !errors.Is(err, ErrStaleClaim) {
+        t.Fatalf("expected ErrStaleClaim, got %v", err)
+    }
+}

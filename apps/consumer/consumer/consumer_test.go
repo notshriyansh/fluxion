@@ -36,6 +36,21 @@ type fakeQueue struct {
 	resolveErr    error
 }
 
+type failingRenewStore struct {
+	idempotency.Store
+	renewErr   error
+	renewCalls atomic.Int32
+}
+
+func (s *failingRenewStore) Renew(
+	ctx context.Context,
+	eventID string,
+	token string,
+) error {
+	s.renewCalls.Add(1)
+	return s.renewErr
+}
+
 func (p *recordingProcessor) Process(
 	ctx context.Context,
 	event processor.Event,
@@ -364,5 +379,182 @@ func TestResolveBatchReturnsQueueResolutionError(t *testing.T) {
 	err := c.resolveBatch(context.Background(), 1, results)
 	if !errors.Is(err, resolveErr) {
 		t.Fatalf("expected wrapped resolution error %v, got %v", resolveErr, err)
+	}
+}
+
+func TestWorkerRenewsClaimDuringLongProcessing(t *testing.T) {
+	eventBody := `{
+		"id": "evt_heartbeat_123",
+		"event": "user.created",
+		"userId": "user-123"
+	}`
+
+	message := queue.Message{
+		ID:      "queue-message-heartbeat",
+		Body:    eventBody,
+		LeaseID: "lease-heartbeat",
+	}
+
+	store := idempotency.NewMemoryStore(150 * time.Millisecond)
+
+	eventProcessor := &blockingProcessor{
+		started: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+
+	c := &Consumer{
+		processor:   eventProcessor,
+		idempotency: store,
+	}
+
+	jobs := make(chan job, 1)
+	results := make(chan result, 1)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+
+	go c.worker(context.Background(), jobs, results, &wg)
+
+	jobs <- job{message: message}
+
+	select {
+	case <-eventProcessor.started:
+	case <-time.After(2 * time.Second):
+		close(eventProcessor.release)
+		close(jobs)
+		wg.Wait()
+		t.Fatal("processor did not start")
+	}
+
+	time.Sleep(400 * time.Millisecond)
+
+	duplicate, err := store.TryStart(
+		context.Background(),
+		"evt_heartbeat_123",
+	)
+	if err != nil {
+		t.Fatalf("check duplicate claim: %v", err)
+	}
+
+	if duplicate.Status != idempotency.AlreadyProcessing {
+		t.Fatalf(
+			"expected active claim to be renewed, got status %d",
+			duplicate.Status,
+		)
+	}
+
+	close(eventProcessor.release)
+
+	select {
+	case got := <-results:
+		if got.err != nil {
+			t.Fatalf("expected processing success, got: %v", got.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not finish")
+	}
+
+	close(jobs)
+	wg.Wait()
+
+	completed, err := store.TryStart(
+		context.Background(),
+		"evt_heartbeat_123",
+	)
+	if err != nil {
+		t.Fatalf("check completed claim: %v", err)
+	}
+
+	if completed.Status != idempotency.AlreadyCompleted {
+		t.Fatalf(
+			"expected completed claim, got status %d",
+			completed.Status,
+		)
+	}
+}
+
+func TestWorkerDoesNotCompleteClaimAfterRenewalFailure(t *testing.T) {
+	eventBody := `{
+		"id": "evt_renew_failure_123",
+		"event": "user.created",
+		"userId": "user-123"
+	}`
+
+	message := queue.Message{
+		ID:      "queue-message-renew-failure",
+		Body:    eventBody,
+		LeaseID: "lease-renew-failure",
+	}
+
+	renewErr := errors.New("simulated renewal failure")
+	baseStore := idempotency.NewMemoryStore(300 * time.Millisecond)
+
+	store := &failingRenewStore{
+		Store:    baseStore,
+		renewErr: renewErr,
+	}
+
+	eventProcessor := &blockingProcessor{
+		started: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+
+	c := &Consumer{
+		processor:   eventProcessor,
+		idempotency: store,
+	}
+
+	jobs := make(chan job, 1)
+	results := make(chan result, 1)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+
+	go c.worker(context.Background(), jobs, results, &wg)
+
+	jobs <- job{message: message}
+
+	select {
+	case <-eventProcessor.started:
+	case <-time.After(2 * time.Second):
+		close(jobs)
+		wg.Wait()
+		t.Fatal("processor did not start")
+	}
+
+	var got result
+
+	select {
+	case got = <-results:
+	case <-time.After(2 * time.Second):
+		close(jobs)
+		wg.Wait()
+		t.Fatal("worker did not return after renewal failure")
+	}
+
+	if !errors.Is(got.err, renewErr) {
+		t.Fatalf("expected renewal error %v, got %v", renewErr, got.err)
+	}
+
+	if store.renewCalls.Load() == 0 {
+		t.Fatal("expected at least one renewal attempt")
+	}
+
+	close(jobs)
+	wg.Wait()
+
+	retryClaim, err := baseStore.TryStart(
+		context.Background(),
+		"evt_renew_failure_123",
+	)
+	if err != nil {
+		t.Fatalf("attempt to reacquire claim: %v", err)
+	}
+
+	if retryClaim.Status != idempotency.Started {
+		t.Fatalf(
+			"expected claim to be released for retry, got status %d",
+			retryClaim.Status,
+		)
 	}
 }

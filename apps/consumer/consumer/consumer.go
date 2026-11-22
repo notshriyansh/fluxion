@@ -87,6 +87,68 @@ func (c *Consumer) Run(ctx context.Context) error {
 	return err
 }
 
+func (c *Consumer) processWithHeartbeat(
+	ctx context.Context,
+	event processor.Event,
+	claim idempotency.Claim,
+) error {
+	interval := c.idempotency.LeaseDuration() / 3
+	if interval <= 0 {
+		return fmt.Errorf("invalid idempotency lease duration")
+	}
+
+	processCtx, cancelProcess := context.WithCancel(ctx)
+	defer cancelProcess()
+
+	stopHeartbeat := make(chan struct{})
+	heartbeatDone := make(chan struct{})
+	renewErr := make(chan error, 1)
+
+	go func() {
+		defer close(heartbeatDone)
+
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-stopHeartbeat:
+				return
+			case <-ticker.C:
+				if err := c.idempotency.Renew(
+					ctx,
+					event.ID,
+					claim.Token,
+				); err != nil {
+					renewErr <- fmt.Errorf(
+						"renew idempotency claim: %w",
+						err,
+					)
+					cancelProcess()
+					return
+				}
+			}
+		}
+	}()
+
+	processErr := c.processor.Process(processCtx, event)
+
+	close(stopHeartbeat)
+	<-heartbeatDone
+
+	select {
+	case err := <-renewErr:
+		if processErr != nil {
+			return fmt.Errorf("%w (processor also returned: %v)", err, processErr)
+		}
+		return err
+	default:
+		return processErr
+	}
+}
+
 func (c *Consumer) worker(
 	ctx context.Context,
 	jobs <-chan job,
@@ -128,7 +190,7 @@ func (c *Consumer) worker(
 						)
 
 					case idempotency.Started:
-						err = c.processor.Process(ctx, event)
+						err = c.processWithHeartbeat(ctx, event, claim)
 
 						if err != nil {
 							if releaseErr := c.idempotency.Release(

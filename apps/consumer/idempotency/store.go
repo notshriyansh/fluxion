@@ -3,6 +3,7 @@ package idempotency
 import (
 	"context"
 	"errors"
+	"time"
 )
 
 type StartResult int
@@ -22,6 +23,8 @@ type Claim struct {
 
 type Store interface {
 	TryStart(ctx context.Context, eventID string) (Claim, error)
+	Renew(ctx context.Context, eventID string, token string) error
 	MarkCompleted(ctx context.Context, eventID, token string) error
 	Release(ctx context.Context, eventID, token string) error
+	LeaseDuration() time.Duration
 }

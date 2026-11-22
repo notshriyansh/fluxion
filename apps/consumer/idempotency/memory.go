@@ -137,3 +137,39 @@ func (s *MemoryStore) Release(
 	delete(s.states, eventID)
 	return nil
 }
+
+func (s *MemoryStore) Renew(
+	ctx context.Context,
+	eventID string,
+	token string,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if eventID == "" || token == "" {
+		return ErrStaleClaim
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	entry, exists := s.states[eventID]
+	now := time.Now()
+
+	if !exists ||
+		entry.status != AlreadyProcessing ||
+		entry.token != token ||
+		!now.Before(entry.leaseUntil) {
+		return ErrStaleClaim
+	}
+
+	entry.leaseUntil = now.Add(s.leaseDuration)
+	s.states[eventID] = entry
+
+	return nil
+}
+
+func (s *MemoryStore) LeaseDuration() time.Duration {
+	return s.leaseDuration
+}

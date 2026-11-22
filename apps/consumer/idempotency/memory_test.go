@@ -111,6 +111,10 @@ func TestMemoryStoreRespectsContextCancellation(t *testing.T) {
 	if err := store.Release(ctx, "evt_123", "token"); err == nil {
 		t.Fatal("expected Release to return context error")
 	}
+
+	if err := store.Renew(ctx, "evt_123", "token"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected Renew to return context error, got %v", err)
+	}
 }
 
 func TestMemoryStoreAllowsRetryAfterRelease(t *testing.T) {
@@ -190,4 +194,62 @@ func TestMemoryStoreRejectsEmptyEventID(t *testing.T) {
 	if _, err := store.TryStart(context.Background(), ""); err == nil {
 		t.Fatal("expected empty event ID to be rejected")
 	}
+}
+
+
+func TestMemoryStoreRenewsActiveClaim(t *testing.T) {
+    store := NewMemoryStore(2 * time.Second)
+    ctx := context.Background()
+
+    claim, err := store.TryStart(ctx, "evt_renew")
+    if err != nil {
+        t.Fatalf("TryStart: %v", err)
+    }
+
+    time.Sleep(500 * time.Millisecond)
+
+    if err := store.Renew(ctx, "evt_renew", claim.Token); err != nil {
+        t.Fatalf("Renew: %v", err)
+    }
+
+    time.Sleep(1700 * time.Millisecond)
+
+    result, err := store.TryStart(ctx, "evt_renew")
+    if err != nil {
+        t.Fatalf("TryStart after renewal: %v", err)
+    }
+
+    if result.Status != AlreadyProcessing {
+        t.Fatalf("expected AlreadyProcessing after renewal, got %v", result.Status)
+    }
+}
+
+func TestMemoryStoreRejectsRenewalAfterExpiry(t *testing.T) {
+    store := NewMemoryStore(50 * time.Millisecond)
+    ctx := context.Background()
+
+    claim, err := store.TryStart(ctx, "evt_expired")
+    if err != nil {
+        t.Fatalf("TryStart: %v", err)
+    }
+
+    time.Sleep(75 * time.Millisecond)
+
+    if err := store.Renew(ctx, "evt_expired", claim.Token); !errors.Is(err, ErrStaleClaim) {
+        t.Fatalf("expected ErrStaleClaim, got %v", err)
+    }
+}
+
+func TestMemoryStoreRejectsRenewalWithWrongToken(t *testing.T) {
+    store := NewMemoryStore()
+    ctx := context.Background()
+
+    _, err := store.TryStart(ctx, "evt_wrong_token")
+    if err != nil {
+        t.Fatalf("TryStart: %v", err)
+    }
+
+    if err := store.Renew(ctx, "evt_wrong_token", "wrong-token"); !errors.Is(err, ErrStaleClaim) {
+        t.Fatalf("expected ErrStaleClaim, got %v", err)
+    }
 }
