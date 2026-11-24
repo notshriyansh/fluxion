@@ -27,7 +27,7 @@ func NewHandler(
 func (h *Handler) Handle(ctx context.Context, body string) error {
 	event, err := processor.DecodeEvent(body)
 	if err != nil {
-		return err
+		return Permanent(err)
 	}
 
 	claim, err := h.idempotency.TryStart(ctx, event.ID)
@@ -40,7 +40,7 @@ func (h *Handler) Handle(ctx context.Context, body string) error {
 		return nil
 
 	case idempotency.AlreadyProcessing:
-		return fmt.Errorf("event already processing: event_id=%s", event.ID)
+		return deferredError(event.ID)
 
 	case idempotency.Started:
 		err = h.processWithHeartbeat(ctx, event, claim)
