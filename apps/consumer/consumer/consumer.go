@@ -42,9 +42,25 @@ func New(
 	workers int,
 	batchSize int,
 ) *Consumer {
+	handler := NewHandler(eventProcessor, idempotencyStore)
+
+	return NewWithHandler(
+		queueClient,
+		handler,
+		workers,
+		batchSize,
+	)
+}
+
+func NewWithHandler(
+	queueClient queueAPI,
+	handler *Handler,
+	workers int,
+	batchSize int,
+) *Consumer {
 	return &Consumer{
 		queue:     queueClient,
-		handler:   NewHandler(eventProcessor, idempotencyStore),
+		handler:   handler,
 		workers:   workers,
 		batchSize: batchSize,
 	}
