@@ -32,6 +32,11 @@ type Client struct {
 	http      *http.Client
 }
 
+type Retry struct {
+	LeaseID      string
+	DelaySeconds int
+}
+
 func NewClient(
 	accountID string,
 	queueID string,
@@ -127,7 +132,7 @@ func (c *Client) Pull(
 func (c *Client) Resolve(
 	ctx context.Context,
 	ackLeaseIDs []string,
-	retryLeaseIDs []string,
+	retries []Retry,
 ) error {
 	url := fmt.Sprintf(
 		"https://api.cloudflare.com/client/v4/accounts/%s/queues/%s/messages/ack",
@@ -136,7 +141,8 @@ func (c *Client) Resolve(
 	)
 
 	type lease struct {
-		LeaseID string `json:"lease_id"`
+		LeaseID      string `json:"lease_id"`
+		DelaySeconds int    `json:"delay_seconds,omitempty"`
 	}
 
 	payload := struct {
@@ -144,7 +150,7 @@ func (c *Client) Resolve(
 		Retries []lease `json:"retries"`
 	}{
 		Acks:    make([]lease, 0, len(ackLeaseIDs)),
-		Retries: make([]lease, 0, len(retryLeaseIDs)),
+		Retries: make([]lease, 0, len(retries)),
 	}
 
 	for _, leaseID := range ackLeaseIDs {
@@ -153,9 +159,10 @@ func (c *Client) Resolve(
 		})
 	}
 
-	for _, leaseID := range retryLeaseIDs {
+	for _, retry := range retries {
 		payload.Retries = append(payload.Retries, lease{
-			LeaseID: leaseID,
+			LeaseID:      retry.LeaseID,
+			DelaySeconds: retry.DelaySeconds,
 		})
 	}
 
