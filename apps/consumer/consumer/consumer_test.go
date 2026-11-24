@@ -75,8 +75,7 @@ func TestWorkerSkipsCompletedDuplicate(t *testing.T) {
 	eventProcessor := &recordingProcessor{}
 
 	c := &Consumer{
-		processor:   eventProcessor,
-		idempotency: idempotency.NewMemoryStore(),
+		handler: NewHandler(eventProcessor, idempotency.NewMemoryStore()),
 	}
 
 	jobs := make(chan job, 2)
@@ -156,8 +155,7 @@ func TestConcurrentDuplicateIsNotProcessedTwice(t *testing.T) {
 	}
 
 	c := &Consumer{
-		processor:   eventProcessor,
-		idempotency: idempotency.NewMemoryStore(),
+		handler: NewHandler(eventProcessor, idempotency.NewMemoryStore()),
 	}
 
 	jobs := make(chan job, 2)
@@ -256,8 +254,7 @@ func TestWorkerReleasesClaimAfterFailure(t *testing.T) {
 	store := idempotency.NewMemoryStore()
 
 	c := &Consumer{
-		processor:   eventProcessor,
-		idempotency: store,
+		handler: NewHandler(eventProcessor, store),
 	}
 
 	jobs := make(chan job, 2)
@@ -403,8 +400,7 @@ func TestWorkerRenewsClaimDuringLongProcessing(t *testing.T) {
 	}
 
 	c := &Consumer{
-		processor:   eventProcessor,
-		idempotency: store,
+		handler: NewHandler(eventProcessor, store),
 	}
 
 	jobs := make(chan job, 1)
@@ -500,8 +496,7 @@ func TestWorkerDoesNotCompleteClaimAfterRenewalFailure(t *testing.T) {
 	}
 
 	c := &Consumer{
-		processor:   eventProcessor,
-		idempotency: store,
+		handler: NewHandler(eventProcessor, store),
 	}
 
 	jobs := make(chan job, 1)

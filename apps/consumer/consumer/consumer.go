@@ -29,11 +29,10 @@ type queueAPI interface {
 }
 
 type Consumer struct {
-	queue       queueAPI
-	processor   processor.Processor
-	idempotency idempotency.Store
-	workers     int
-	batchSize   int
+	queue     queueAPI
+	handler   *Handler
+	workers   int
+	batchSize int
 }
 
 func New(
@@ -43,12 +42,27 @@ func New(
 	workers int,
 	batchSize int,
 ) *Consumer {
+	handler := NewHandler(eventProcessor, idempotencyStore)
+
+	return NewWithHandler(
+		queueClient,
+		handler,
+		workers,
+		batchSize,
+	)
+}
+
+func NewWithHandler(
+	queueClient queueAPI,
+	handler *Handler,
+	workers int,
+	batchSize int,
+) *Consumer {
 	return &Consumer{
-		queue:       queueClient,
-		processor:   eventProcessor,
-		idempotency: idempotencyStore,
-		workers:     workers,
-		batchSize:   batchSize,
+		queue:     queueClient,
+		handler:   handler,
+		workers:   workers,
+		batchSize: batchSize,
 	}
 }
 
@@ -87,68 +101,6 @@ func (c *Consumer) Run(ctx context.Context) error {
 	return err
 }
 
-func (c *Consumer) processWithHeartbeat(
-	ctx context.Context,
-	event processor.Event,
-	claim idempotency.Claim,
-) error {
-	interval := c.idempotency.LeaseDuration() / 3
-	if interval <= 0 {
-		return fmt.Errorf("invalid idempotency lease duration")
-	}
-
-	processCtx, cancelProcess := context.WithCancel(ctx)
-	defer cancelProcess()
-
-	stopHeartbeat := make(chan struct{})
-	heartbeatDone := make(chan struct{})
-	renewErr := make(chan error, 1)
-
-	go func() {
-		defer close(heartbeatDone)
-
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-stopHeartbeat:
-				return
-			case <-ticker.C:
-				if err := c.idempotency.Renew(
-					ctx,
-					event.ID,
-					claim.Token,
-				); err != nil {
-					renewErr <- fmt.Errorf(
-						"renew idempotency claim: %w",
-						err,
-					)
-					cancelProcess()
-					return
-				}
-			}
-		}
-	}()
-
-	processErr := c.processor.Process(processCtx, event)
-
-	close(stopHeartbeat)
-	<-heartbeatDone
-
-	select {
-	case err := <-renewErr:
-		if processErr != nil {
-			return fmt.Errorf("%w (processor also returned: %v)", err, processErr)
-		}
-		return err
-	default:
-		return processErr
-	}
-}
-
 func (c *Consumer) worker(
 	ctx context.Context,
 	jobs <-chan job,
@@ -168,60 +120,7 @@ func (c *Consumer) worker(
 			}
 
 			message := currentJob.message
-			event, err := processor.DecodeEvent(message.Body)
-
-			if err == nil {
-				claim, storeErr := c.idempotency.TryStart(ctx, event.ID)
-
-				if storeErr != nil {
-					err = fmt.Errorf("check idempotency: %w", storeErr)
-				} else {
-					switch claim.Status {
-					case idempotency.AlreadyCompleted:
-						log.Printf(
-							"skipping completed event: event_id=%s",
-							event.ID,
-						)
-
-					case idempotency.AlreadyProcessing:
-						err = fmt.Errorf(
-							"event already processing: event_id=%s",
-							event.ID,
-						)
-
-					case idempotency.Started:
-						err = c.processWithHeartbeat(ctx, event, claim)
-
-						if err != nil {
-							if releaseErr := c.idempotency.Release(
-								ctx,
-								event.ID,
-								claim.Token,
-							); releaseErr != nil {
-								err = fmt.Errorf(
-									"%w; release idempotency claim: %v",
-									err,
-									releaseErr,
-								)
-							}
-						} else {
-							// Do not release the claim if completion recording
-							// fails: processing may already have had side effects.
-							err = c.idempotency.MarkCompleted(
-								ctx,
-								event.ID,
-								claim.Token,
-							)
-						}
-
-					default:
-						err = fmt.Errorf(
-							"unexpected idempotency result: %d",
-							claim.Status,
-						)
-					}
-				}
-			}
+			err := c.handler.Handle(ctx, message.Body)
 
 			select {
 			case results <- result{
