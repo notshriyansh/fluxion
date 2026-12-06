@@ -56,3 +56,16 @@ func ClassifyFailure(err error) FailureKind {
 func deferredError(eventID string) error {
 	return fmt.Errorf("%w: event_id=%s", ErrDeferred, eventID)
 }
+
+func (kind FailureKind) String() string {
+    switch kind {
+    case FailureRetryable:
+        return "retryable"
+    case FailurePermanent:
+        return "permanent"
+    case FailureDeferred:
+        return "deferred"
+    default:
+        return "unknown"
+    }
+}

@@ -3,9 +3,13 @@ package kafka
 import (
 	"context"
 	"errors"
+	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 
+	coreconsumer "github.com/notshriyansh/fluxion/consumer/consumer"
+	fluxionmetrics "github.com/notshriyansh/fluxion/consumer/metrics"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -74,6 +78,217 @@ func newTestRecord(topic string, partition int32, offset int64, body string) *kg
 		Partition: partition,
 		Offset:    offset,
 		Value:     []byte(body),
+	}
+}
+
+func kafkaMetricsOutput(t *testing.T, m *fluxionmetrics.Metrics) string {
+	t.Helper()
+
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest("GET", "/metrics", nil)
+
+	m.Handler().ServeHTTP(recorder, request)
+
+	if recorder.Code != 200 {
+		t.Fatalf("expected metrics status 200, got %d", recorder.Code)
+	}
+
+	return recorder.Body.String()
+}
+
+func TestProcessFetchesRecordsSuccessfulMetrics(t *testing.T) {
+	client := &fakeKafkaClient{
+		partitions: []partitionFetch{
+			{
+				topic:     "events",
+				partition: 0,
+				records: []*kgo.Record{
+					newTestRecord("events", 0, 10, "event-10"),
+					newTestRecord("events", 0, 11, "event-11"),
+				},
+			},
+		},
+	}
+
+	m := fluxionmetrics.New()
+	consumer, err := newConsumer(client, &fakeEventHandler{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer.WithMetrics(m)
+
+	if err := consumer.processFetches(context.Background(), client.partitions); err != nil {
+		t.Fatalf("processFetches() error = %v", err)
+	}
+
+	got := kafkaMetricsOutput(t, m)
+
+	expected := []string{
+		`fluxion_events_received_total{transport="kafka"} 2`,
+		`fluxion_events_processed_total{transport="kafka"} 2`,
+		`fluxion_event_processing_duration_seconds_count{transport="kafka"} 2`,
+		`fluxion_events_acked_total{transport="kafka"} 2`,
+		`fluxion_workers_active{transport="kafka"} 0`,
+	}
+
+	for _, metric := range expected {
+		if !strings.Contains(got, metric) {
+			t.Errorf("expected metric %q in output:\n%s", metric, got)
+		}
+	}
+}
+
+func TestProcessFetchesRecordsFailureMetrics(t *testing.T) {
+	handlerErr := errors.New("temporary processing failure")
+
+	client := &fakeKafkaClient{
+		partitions: []partitionFetch{
+			{
+				topic:     "events",
+				partition: 0,
+				records: []*kgo.Record{
+					newTestRecord("events", 0, 10, "success"),
+					newTestRecord("events", 0, 11, "failure"),
+					newTestRecord("events", 0, 12, "not-processed"),
+				},
+			},
+		},
+	}
+
+	handler := &fakeEventHandler{
+		failOn:     "failure",
+		handlerErr: handlerErr,
+	}
+
+	m := fluxionmetrics.New()
+	consumer, err := newConsumer(client, handler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer.WithMetrics(m)
+
+	err = consumer.processFetches(context.Background(), client.partitions)
+	if !errors.Is(err, handlerErr) {
+		t.Fatalf("processFetches() error = %v, want %v", err, handlerErr)
+	}
+
+	got := kafkaMetricsOutput(t, m)
+
+	expected := []string{
+		`fluxion_events_received_total{transport="kafka"} 3`,
+		`fluxion_events_processed_total{transport="kafka"} 1`,
+		`fluxion_events_failed_total{failure_kind="retryable",transport="kafka"} 1`,
+		`fluxion_event_processing_duration_seconds_count{transport="kafka"} 2`,
+		`fluxion_events_acked_total{transport="kafka"} 1`,
+		`fluxion_workers_active{transport="kafka"} 0`,
+	}
+
+	for _, metric := range expected {
+		if !strings.Contains(got, metric) {
+			t.Errorf("expected metric %q in output:\n%s", metric, got)
+		}
+	}
+
+	if strings.Contains(got, `fluxion_events_retried_total{failure_kind="retryable",transport="kafka"}`) {
+		t.Errorf("Kafka should not record explicit retry scheduling:\n%s", got)
+	}
+
+	if len(handler.bodies) != 2 {
+		t.Errorf("handled %d records, want 2", len(handler.bodies))
+	}
+}
+
+func TestProcessFetchesRecordsDeferredMetrics(t *testing.T) {
+	client := &fakeKafkaClient{
+		partitions: []partitionFetch{
+			{
+				topic:     "events",
+				partition: 0,
+				records: []*kgo.Record{
+					newTestRecord("events", 0, 10, "deferred"),
+				},
+			},
+		},
+	}
+
+	handler := &fakeEventHandler{
+		failOn:     "deferred",
+		handlerErr: coreconsumer.ErrDeferred,
+	}
+
+	m := fluxionmetrics.New()
+	consumer, err := newConsumer(client, handler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer.WithMetrics(m)
+
+	err = consumer.processFetches(context.Background(), client.partitions)
+	if !errors.Is(err, coreconsumer.ErrDeferred) {
+		t.Fatalf("processFetches() error = %v, want %v", err, coreconsumer.ErrDeferred)
+	}
+
+	got := kafkaMetricsOutput(t, m)
+
+	expected := []string{
+		`fluxion_events_received_total{transport="kafka"} 1`,
+		`fluxion_events_failed_total{failure_kind="deferred",transport="kafka"} 1`,
+		`fluxion_events_deferred_total{transport="kafka"} 1`,
+		`fluxion_event_processing_duration_seconds_count{transport="kafka"} 1`,
+		`fluxion_workers_active{transport="kafka"} 0`,
+	}
+
+	for _, metric := range expected {
+		if !strings.Contains(got, metric) {
+			t.Errorf("expected metric %q in output:\n%s", metric, got)
+		}
+	}
+
+	if strings.Contains(got, `fluxion_events_retried_total{failure_kind="deferred",transport="kafka"}`) {
+		t.Errorf("Kafka should not record explicit retry scheduling:\n%s", got)
+	}
+
+	if strings.Contains(got, `fluxion_events_acked_total{transport="kafka"}`) {
+		t.Errorf("failed record must not be acknowledged:\n%s", got)
+	}
+}
+
+func TestProcessFetchesDoesNotRecordAckOnCommitFailure(t *testing.T) {
+	commitErr := errors.New("Kafka commit failed")
+
+	client := &fakeKafkaClient{
+		commitErr: commitErr,
+		partitions: []partitionFetch{
+			{
+				topic:     "events",
+				partition: 0,
+				records: []*kgo.Record{
+					newTestRecord("events", 0, 10, "success"),
+				},
+			},
+		},
+	}
+
+	m := fluxionmetrics.New()
+	consumer, err := newConsumer(client, &fakeEventHandler{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer.WithMetrics(m)
+
+	err = consumer.processFetches(context.Background(), client.partitions)
+	if !errors.Is(err, commitErr) {
+		t.Fatalf("processFetches() error = %v, want %v", err, commitErr)
+	}
+
+	got := kafkaMetricsOutput(t, m)
+
+	if !strings.Contains(got, `fluxion_events_processed_total{transport="kafka"} 1`) {
+		t.Errorf("expected processed metric after successful handling:\n%s", got)
+	}
+
+	if strings.Contains(got, `fluxion_events_acked_total{transport="kafka"}`) {
+		t.Errorf("ACK metric must not be recorded after failed commit:\n%s", got)
 	}
 }
 
