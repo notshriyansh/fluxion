@@ -391,3 +391,49 @@ func TestPostgresStoreRejectsRenewalWithWrongToken(t *testing.T) {
         t.Fatalf("expected ErrStaleClaim, got %v", err)
     }
 }
+
+
+func TestPostgresStoreRecoversAbandonedClaim(t *testing.T) {
+	store, _, eventID := newTestPostgresStore(t, 300*time.Millisecond)
+	ctx := context.Background()
+
+	workerA, err := store.TryStart(ctx, eventID)
+	if err != nil {
+		t.Fatalf("worker A TryStart: %v", err)
+	}
+	if workerA.Status != Started {
+		t.Fatalf("expected worker A to start, got %v", workerA.Status)
+	}
+
+	time.Sleep(600 * time.Millisecond)
+
+	workerB, err := store.TryStart(ctx, eventID)
+	if err != nil {
+		t.Fatalf("worker B TryStart: %v", err)
+	}
+	if workerB.Status != Started {
+		t.Fatalf("expected worker B to reclaim claim, got %v", workerB.Status)
+	}
+	if workerB.Token == workerA.Token {
+		t.Fatal("expected worker B to receive a new claim token")
+	}
+
+	if err := store.MarkCompleted(ctx, eventID, workerA.Token); !errors.Is(err, ErrStaleClaim) {
+		t.Fatalf("expected stale claim error for worker A completion, got %v", err)
+	}
+	if err := store.Release(ctx, eventID, workerA.Token); !errors.Is(err, ErrStaleClaim) {
+		t.Fatalf("expected stale claim error for worker A release, got %v", err)
+	}
+
+	if err := store.MarkCompleted(ctx, eventID, workerB.Token); err != nil {
+		t.Fatalf("worker B MarkCompleted: %v", err)
+	}
+
+	result, err := store.TryStart(ctx, eventID)
+	if err != nil {
+		t.Fatalf("TryStart after completion: %v", err)
+	}
+	if result.Status != AlreadyCompleted {
+		t.Fatalf("expected AlreadyCompleted, got %v", result.Status)
+	}
+}

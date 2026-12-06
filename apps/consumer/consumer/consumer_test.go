@@ -31,9 +31,9 @@ type failOnceProcessor struct {
 }
 
 type fakeQueue struct {
-	ackLeaseIDs   []string
-	retryLeaseIDs []string
-	resolveErr    error
+	ackLeaseIDs []string
+	retries     []queue.Retry
+	resolveErr  error
 }
 
 type failingRenewStore struct {
@@ -311,10 +311,10 @@ func (q *fakeQueue) Pull(
 func (q *fakeQueue) Resolve(
 	ctx context.Context,
 	ackLeaseIDs []string,
-	retryLeaseIDs []string,
+	retries []queue.Retry,
 ) error {
 	q.ackLeaseIDs = append([]string(nil), ackLeaseIDs...)
-	q.retryLeaseIDs = append([]string(nil), retryLeaseIDs...)
+	q.retries = append([]queue.Retry(nil), retries...)
 	return q.resolveErr
 }
 
@@ -339,7 +339,6 @@ func TestResolveBatchSeparatesAcksAndRetries(t *testing.T) {
 	}
 
 	sort.Strings(fake.ackLeaseIDs)
-	sort.Strings(fake.retryLeaseIDs)
 
 	expectedAcks := []string{"lease-duplicate", "lease-success"}
 	expectedRetries := []string{"lease-failed"}
@@ -347,18 +346,27 @@ func TestResolveBatchSeparatesAcksAndRetries(t *testing.T) {
 	if len(fake.ackLeaseIDs) != len(expectedAcks) {
 		t.Fatalf("expected ACKs %v, got %v", expectedAcks, fake.ackLeaseIDs)
 	}
+
 	for i := range expectedAcks {
 		if fake.ackLeaseIDs[i] != expectedAcks[i] {
 			t.Fatalf("expected ACKs %v, got %v", expectedAcks, fake.ackLeaseIDs)
 		}
 	}
 
-	if len(fake.retryLeaseIDs) != len(expectedRetries) {
-		t.Fatalf("expected retries %v, got %v", expectedRetries, fake.retryLeaseIDs)
+	if len(fake.retries) != len(expectedRetries) {
+		t.Fatalf("expected retries %v, got %v", expectedRetries, fake.retries)
 	}
+
 	for i := range expectedRetries {
-		if fake.retryLeaseIDs[i] != expectedRetries[i] {
-			t.Fatalf("expected retries %v, got %v", expectedRetries, fake.retryLeaseIDs)
+		if fake.retries[i].LeaseID != expectedRetries[i] {
+			t.Fatalf("expected retries %v, got %v", expectedRetries, fake.retries)
+		}
+
+		if fake.retries[i].DelaySeconds != 1 {
+			t.Fatalf(
+				"expected retry delay of 1 second, got %d",
+				fake.retries[i].DelaySeconds,
+			)
 		}
 	}
 }
@@ -551,5 +559,84 @@ func TestWorkerDoesNotCompleteClaimAfterRenewalFailure(t *testing.T) {
 			"expected claim to be released for retry, got status %d",
 			retryClaim.Status,
 		)
+	}
+}
+
+func TestResolveBatchFailurePolicies(t *testing.T) {
+	tests := []struct {
+		name          string
+		err           error
+		wantAck       bool
+		wantRetry     bool
+		wantDelaySecs int
+	}{
+		{
+			name:    "successful processing is acknowledged",
+			err:     nil,
+			wantAck: true,
+		},
+		{
+			name:          "retryable failure uses normal delay",
+			err:           errors.New("temporary processor failure"),
+			wantRetry:     true,
+			wantDelaySecs: retryDelaySeconds,
+		},
+		{
+			name:          "permanent failure is retried toward DLQ",
+			err:           Permanent(errors.New("invalid event")),
+			wantRetry:     true,
+			wantDelaySecs: retryDelaySeconds,
+		},
+		{
+			name:          "deferred failure uses longer delay",
+			err:           deferredError("evt-123"),
+			wantRetry:     true,
+			wantDelaySecs: deferredRetryDelaySeconds,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fake := &fakeQueue{}
+			c := &Consumer{queue: fake}
+
+			results := make(chan result, 1)
+			results <- result{
+				message: queue.Message{
+					ID:      "message-123",
+					LeaseID: "lease-123",
+				},
+				err: tt.err,
+			}
+
+			if err := c.resolveBatch(context.Background(), 1, results); err != nil {
+				t.Fatalf("resolveBatch returned an unexpected error: %v", err)
+			}
+
+			if got := len(fake.ackLeaseIDs) == 1; got != tt.wantAck {
+				t.Errorf("expected acknowledged=%t, got %t", tt.wantAck, got)
+			}
+
+			if got := len(fake.retries) == 1; got != tt.wantRetry {
+				t.Errorf("expected retried=%t, got %t", tt.wantRetry, got)
+			}
+
+			if tt.wantRetry {
+				if fake.retries[0].LeaseID != "lease-123" {
+					t.Errorf(
+						"expected retry lease ID lease-123, got %q",
+						fake.retries[0].LeaseID,
+					)
+				}
+
+				if fake.retries[0].DelaySeconds != tt.wantDelaySecs {
+					t.Errorf(
+						"expected retry delay %d, got %d",
+						tt.wantDelaySecs,
+						fake.retries[0].DelaySeconds,
+					)
+				}
+			}
+		})
 	}
 }

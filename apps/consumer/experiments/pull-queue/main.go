@@ -49,27 +49,32 @@ func main() {
 	}
 
 	var ackLeaseIDs []string
-	var retryLeaseIDs []string
+	var retries []queue.Retry
 
 	for _, message := range messages {
 		// Simulate processing:
 		//
 		// ack.test succeeds
 		// everything else is deliberately retried.
-		if message.Body != "" {
-			if messageBodyContainsAckTest(message.Body) {
-				ackLeaseIDs = append(ackLeaseIDs, message.LeaseID)
-			} else {
-				retryLeaseIDs = append(retryLeaseIDs, message.LeaseID)
-			}
+		if message.Body == "" {
+			continue
+		}
+
+		if messageBodyContainsAckTest(message.Body) {
+			ackLeaseIDs = append(ackLeaseIDs, message.LeaseID)
+		} else {
+			retries = append(retries, queue.Retry{
+				LeaseID:      message.LeaseID,
+				DelaySeconds: 1,
+			})
 		}
 	}
 
-	if len(ackLeaseIDs) > 0 || len(retryLeaseIDs) > 0 {
+	if len(ackLeaseIDs) > 0 || len(retries) > 0 {
 		if err := client.Resolve(
 			context.Background(),
 			ackLeaseIDs,
-			retryLeaseIDs,
+			retries,
 		); err != nil {
 			log.Fatal(err)
 		}
@@ -78,7 +83,7 @@ func main() {
 	fmt.Printf(
 		"Resolved: %d ACKed, %d retried\n",
 		len(ackLeaseIDs),
-		len(retryLeaseIDs),
+		len(retries),
 	)
 }
 

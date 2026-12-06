@@ -12,7 +12,11 @@ import (
 	"github.com/notshriyansh/fluxion/consumer/queue"
 )
 
-const visibilityTimeoutMs = 30_000
+const (
+	visibilityTimeoutMs       = 30_000
+	retryDelaySeconds         = 1
+	deferredRetryDelaySeconds = 5
+)
 
 type queueAPI interface {
 	Pull(
@@ -24,7 +28,7 @@ type queueAPI interface {
 	Resolve(
 		ctx context.Context,
 		ackLeaseIDs []string,
-		retryLeaseIDs []string,
+		retries []queue.Retry,
 	) error
 }
 
@@ -187,7 +191,7 @@ func (c *Consumer) resolveBatch(
 	results <-chan result,
 ) error {
 	var ackLeaseIDs []string
-	var retryLeaseIDs []string
+	var retries []queue.Retry
 
 	for i := 0; i < expected; i++ {
 		select {
@@ -196,35 +200,61 @@ func (c *Consumer) resolveBatch(
 
 		case workerResult := <-results:
 			message := workerResult.message
+			kind := ClassifyFailure(workerResult.err)
 
-			if workerResult.err != nil {
-				log.Printf(
-					"message failed: id=%s attempts=%d error=%v",
-					message.ID,
-					message.Attempts,
-					workerResult.err,
-				)
-
-				retryLeaseIDs = append(retryLeaseIDs, message.LeaseID)
+			if kind == FailureNone {
+				ackLeaseIDs = append(ackLeaseIDs, message.LeaseID)
 				continue
 			}
 
-			ackLeaseIDs = append(ackLeaseIDs, message.LeaseID)
+			log.Printf(
+				"message failed: id=%s attempts=%d kind=%d error=%v",
+				message.ID,
+				message.Attempts,
+				kind,
+				workerResult.err,
+			)
+
+			delaySeconds := retryDelaySeconds
+
+			switch kind {
+			case FailureRetryable:
+				// Transient failure: retry normally.
+			case FailurePermanent:
+				// Do not ACK or discard. Let the configured queue
+				// retry limit eventually move this message to the DLQ.
+			case FailureDeferred:
+				// Another worker owns the idempotency claim.
+				// Back off to reduce repeated contention.
+				delaySeconds = deferredRetryDelaySeconds
+			default:
+				// Defensive fallback for an unknown classification.
+				log.Printf(
+					"unknown failure classification: id=%s kind=%d; retrying",
+					message.ID,
+					kind,
+				)
+			}
+
+			retries = append(retries, queue.Retry{
+				LeaseID:      message.LeaseID,
+				DelaySeconds: delaySeconds,
+			})
 		}
 	}
 
-	if len(ackLeaseIDs) == 0 && len(retryLeaseIDs) == 0 {
+	if len(ackLeaseIDs) == 0 && len(retries) == 0 {
 		return nil
 	}
 
-	if err := c.queue.Resolve(ctx, ackLeaseIDs, retryLeaseIDs); err != nil {
+	if err := c.queue.Resolve(ctx, ackLeaseIDs, retries); err != nil {
 		return fmt.Errorf("resolve messages: %w", err)
 	}
 
 	log.Printf(
 		"batch resolved: acked=%d retried=%d",
 		len(ackLeaseIDs),
-		len(retryLeaseIDs),
+		len(retries),
 	)
 
 	return nil
