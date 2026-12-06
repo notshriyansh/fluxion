@@ -14,10 +14,19 @@ import (
 )
 
 const (
-	visibilityTimeoutMs       = 30_000
+	defaultVisibilityTimeout  = 30 * time.Second
+	defaultRetryDelay         = time.Second
+	defaultDeferredRetryDelay = 5 * time.Second
+
 	retryDelaySeconds         = 1
 	deferredRetryDelaySeconds = 5
 )
+
+type Settings struct {
+	VisibilityTimeout  time.Duration
+	RetryDelay         time.Duration
+	DeferredRetryDelay time.Duration
+}
 
 type queueAPI interface {
 	Pull(
@@ -39,6 +48,7 @@ type Consumer struct {
 	workers   int
 	batchSize int
 	metrics   *fluxionmetrics.Metrics
+	settings  Settings
 }
 
 func New(
@@ -69,7 +79,51 @@ func NewWithHandler(
 		handler:   handler,
 		workers:   workers,
 		batchSize: batchSize,
+		settings: Settings{
+			VisibilityTimeout:  defaultVisibilityTimeout,
+			RetryDelay:         defaultRetryDelay,
+			DeferredRetryDelay: defaultDeferredRetryDelay,
+		},
 	}
+}
+
+func (c *Consumer) WithSettings(settings Settings) (*Consumer, error) {
+	if settings.VisibilityTimeout < time.Millisecond {
+		return nil, fmt.Errorf("visibility timeout must be at least 1ms")
+	}
+	if settings.RetryDelay < 0 {
+		return nil, fmt.Errorf("retry delay must not be negative")
+	}
+	if settings.DeferredRetryDelay < 0 {
+		return nil, fmt.Errorf("deferred retry delay must not be negative")
+	}
+
+	c.settings = settings
+	return c, nil
+}
+
+func durationToSecondsCeil(d time.Duration) int {
+	if d <= 0 {
+		return 0
+	}
+
+	return int((d + time.Second - 1) / time.Second)
+}
+
+func (c *Consumer) settingsWithDefaults() Settings {
+	settings := c.settings
+
+	if settings.VisibilityTimeout == 0 {
+		settings.VisibilityTimeout = defaultVisibilityTimeout
+	}
+	if settings.RetryDelay == 0 {
+		settings.RetryDelay = defaultRetryDelay
+	}
+	if settings.DeferredRetryDelay == 0 {
+		settings.DeferredRetryDelay = defaultDeferredRetryDelay
+	}
+
+	return settings
 }
 
 func (c *Consumer) WithMetrics(m *fluxionmetrics.Metrics) *Consumer {
@@ -185,7 +239,7 @@ func (c *Consumer) poll(
 		messages, backlog, err := c.queue.Pull(
 			ctx,
 			c.batchSize,
-			visibilityTimeoutMs,
+			int(c.settingsWithDefaults().VisibilityTimeout/time.Millisecond),
 		)
 		if err != nil {
 			return fmt.Errorf("pull messages: %w", err)
@@ -233,6 +287,8 @@ func (c *Consumer) resolveBatch(
 
 	retryCounts := make(map[string]int)
 
+	settings := c.settingsWithDefaults()
+
 	for i := 0; i < expected; i++ {
 		select {
 		case <-ctx.Done():
@@ -255,13 +311,13 @@ func (c *Consumer) resolveBatch(
 				workerResult.err,
 			)
 
-			delaySeconds := retryDelaySeconds
+			delaySeconds := durationToSecondsCeil(settings.RetryDelay)
 
 			switch kind {
 			case FailureRetryable:
 			case FailurePermanent:
 			case FailureDeferred:
-				delaySeconds = deferredRetryDelaySeconds
+				delaySeconds = durationToSecondsCeil(settings.DeferredRetryDelay)
 			default:
 				log.Printf(
 					"unknown failure classification: id=%s kind=%d; retrying",

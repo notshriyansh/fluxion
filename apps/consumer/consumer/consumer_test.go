@@ -33,9 +33,15 @@ type failOnceProcessor struct {
 }
 
 type fakeQueue struct {
-	ackLeaseIDs []string
-	retries     []queue.Retry
-	resolveErr  error
+	ackLeaseIDs      []string
+	retries          []queue.Retry
+	resolveErr       error
+	pullBatchSize    int
+	pullVisibilityMs int
+	pullMessages     []queue.Message
+	pullBacklog      int
+	pullCalls        int
+	pullCalled       chan struct{}
 }
 
 type failingRenewStore struct {
@@ -533,7 +539,18 @@ func (q *fakeQueue) Pull(
 	batchSize int,
 	visibilityTimeoutMs int,
 ) ([]queue.Message, int, error) {
-	return nil, 0, nil
+	q.pullBatchSize = batchSize
+	q.pullVisibilityMs = visibilityTimeoutMs
+	q.pullCalls++
+
+	if q.pullCalled != nil {
+		select {
+		case q.pullCalled <- struct{}{}:
+		default:
+		}
+	}
+
+	return q.pullMessages, q.pullBacklog, nil
 }
 
 func (q *fakeQueue) Resolve(
@@ -787,6 +804,130 @@ func TestWorkerDoesNotCompleteClaimAfterRenewalFailure(t *testing.T) {
 			"expected claim to be released for retry, got status %d",
 			retryClaim.Status,
 		)
+	}
+}
+
+func TestResolveBatchUsesConfiguredRetryDelays(t *testing.T) {
+	fake := &fakeQueue{}
+
+	c := NewWithHandler(
+		fake,
+		nil,
+		1,
+		1,
+	)
+
+	configured := Settings{
+		VisibilityTimeout:  45 * time.Second,
+		RetryDelay:         1500 * time.Millisecond,
+		DeferredRetryDelay: 7 * time.Second,
+	}
+
+	c, err := c.WithSettings(configured)
+	if err != nil {
+		t.Fatalf("WithSettings returned an unexpected error: %v", err)
+	}
+
+	results := make(chan result, 2)
+
+	results <- result{
+		message: queue.Message{
+			ID:      "retryable",
+			LeaseID: "lease-retryable",
+		},
+		err: errors.New("temporary failure"),
+	}
+
+	results <- result{
+		message: queue.Message{
+			ID:      "deferred",
+			LeaseID: "lease-deferred",
+		},
+		err: deferredError("event-123"),
+	}
+
+	if err := c.resolveBatch(context.Background(), 2, results); err != nil {
+		t.Fatalf("resolveBatch returned an unexpected error: %v", err)
+	}
+
+	if len(fake.retries) != 2 {
+		t.Fatalf("expected 2 retries, got %d", len(fake.retries))
+	}
+
+	if fake.retries[0].DelaySeconds != 2 {
+		t.Errorf("expected normal retry delay 2, got %d", fake.retries[0].DelaySeconds)
+	}
+
+	if fake.retries[1].DelaySeconds != 7 {
+		t.Errorf("expected deferred retry delay 7, got %d", fake.retries[1].DelaySeconds)
+	}
+}
+
+func TestDurationToSecondsCeil(t *testing.T) {
+	tests := []struct {
+		name  string
+		input time.Duration
+		want  int
+	}{
+		{name: "zero", input: 0, want: 0},
+		{name: "exact second", input: time.Second, want: 1},
+		{name: "fractional second", input: 1500 * time.Millisecond, want: 2},
+		{name: "small fraction", input: time.Millisecond, want: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := durationToSecondsCeil(tt.input)
+			if got != tt.want {
+				t.Fatalf("expected %d seconds, got %d", tt.want, got)
+			}
+		})
+	}
+}
+
+func TestPollUsesConfiguredVisibilityTimeout(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	fake := &fakeQueue{
+		pullCalled: make(chan struct{}, 1),
+	}
+
+	c := NewWithHandler(fake, nil, 1, 25)
+
+	c, err := c.WithSettings(Settings{
+		VisibilityTimeout:  45 * time.Second,
+		RetryDelay:         time.Second,
+		DeferredRetryDelay: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("WithSettings returned an unexpected error: %v", err)
+	}
+
+	done := make(chan error, 1)
+
+	go func() {
+		done <- c.poll(ctx, make(chan job, 1), make(chan result, 1))
+	}()
+
+	select {
+	case <-fake.pullCalled:
+	case <-time.After(time.Second):
+		t.Fatal("poll did not call Pull")
+	}
+
+	cancel()
+
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context cancellation, got %v", err)
+	}
+
+	if fake.pullVisibilityMs != 45_000 {
+		t.Fatalf("expected visibility timeout 45000ms, got %d", fake.pullVisibilityMs)
+	}
+
+	if fake.pullBatchSize != 25 {
+		t.Fatalf("expected batch size 25, got %d", fake.pullBatchSize)
 	}
 }
 

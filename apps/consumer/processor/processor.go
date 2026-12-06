@@ -17,40 +17,62 @@ type Processor interface {
 	Process(ctx context.Context, event Event) error
 }
 
-type EventProcessor struct{}
+type EventProcessor struct {
+	processingDelay time.Duration
+	logEvents       bool
+}
 
 func NewEventProcessor() *EventProcessor {
-	return &EventProcessor{}
+	return NewEventProcessorWithOptions(500*time.Millisecond, true)
+}
+
+func NewEventProcessorWithOptions(
+	processingDelay time.Duration,
+	logEvents bool,
+) *EventProcessor {
+	return &EventProcessor{
+		processingDelay: processingDelay,
+		logEvents:       logEvents,
+	}
 }
 
 func (p *EventProcessor) Process(
 	ctx context.Context,
 	event Event,
 ) error {
-	fmt.Printf(
-		"processing event_id=%s event=%s user=%s\n",
-		event.ID,
-		event.Event,
-		event.UserID,
-	)
+	if p.logEvents {
+		fmt.Printf(
+			"processing event_id=%s event=%s user=%s\n",
+			event.ID,
+			event.Event,
+			event.UserID,
+		)
+	}
 
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
+	if p.processingDelay > 0 {
+		timer := time.NewTimer(p.processingDelay)
+		defer timer.Stop()
 
-	case <-time.After(500 * time.Millisecond):
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+
+		case <-timer.C:
+		}
 	}
 
 	if event.Event == "failure.test" {
 		return fmt.Errorf("simulated processing failure")
 	}
 
-	fmt.Printf(
-		"finished event_id=%s event=%s user=%s\n",
-		event.ID,
-		event.Event,
-		event.UserID,
-	)
+	if p.logEvents {
+		fmt.Printf(
+			"finished event_id=%s event=%s user=%s\n",
+			event.ID,
+			event.Event,
+			event.UserID,
+		)
+	}
 
 	return nil
 }
