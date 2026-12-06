@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http/httptest"
 	"sort"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/notshriyansh/fluxion/consumer/idempotency"
+	fluxionmetrics "github.com/notshriyansh/fluxion/consumer/metrics"
 	"github.com/notshriyansh/fluxion/consumer/processor"
 	"github.com/notshriyansh/fluxion/consumer/queue"
 )
@@ -40,6 +42,232 @@ type failingRenewStore struct {
 	idempotency.Store
 	renewErr   error
 	renewCalls atomic.Int32
+}
+
+type pollTestQueue struct {
+	messages []queue.Message
+	cancel   context.CancelFunc
+}
+
+func metricsOutput(t *testing.T, m *fluxionmetrics.Metrics) string {
+	t.Helper()
+
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest("GET", "/metrics", nil)
+
+	m.Handler().ServeHTTP(recorder, request)
+
+	if recorder.Code != 200 {
+		t.Fatalf("expected metrics status 200, got %d", recorder.Code)
+	}
+
+	return recorder.Body.String()
+}
+
+func TestWorkerRecordsProcessingMetrics(t *testing.T) {
+	eventBody := `{
+        "id": "evt_metrics_123",
+        "event": "user.created",
+        "userId": "user-123"
+    }`
+
+	m := fluxionmetrics.New()
+
+	c := &Consumer{
+		handler: NewHandler(
+			&recordingProcessor{},
+			idempotency.NewMemoryStore(),
+		),
+		metrics: m,
+	}
+
+	jobs := make(chan job, 1)
+	results := make(chan result, 1)
+
+	jobs <- job{
+		message: queue.Message{
+			ID:      "message-metrics",
+			Body:    eventBody,
+			LeaseID: "lease-metrics",
+		},
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+
+	go c.worker(context.Background(), jobs, results, &wg)
+
+	wg.Wait()
+	close(results)
+
+	got := metricsOutput(t, m)
+
+	expected := []string{
+		`fluxion_events_processed_total{transport="cloudflare"} 1`,
+		`fluxion_event_processing_duration_seconds_count{transport="cloudflare"} 1`,
+		`fluxion_workers_active{transport="cloudflare"} 0`,
+	}
+
+	for _, metric := range expected {
+		if !strings.Contains(got, metric) {
+			t.Errorf("expected metric %q in output:\n%s", metric, got)
+		}
+	}
+}
+
+func TestResolveBatchRecordsResolutionMetrics(t *testing.T) {
+	fake := &fakeQueue{}
+	m := fluxionmetrics.New()
+
+	c := &Consumer{
+		queue:   fake,
+		metrics: m,
+	}
+
+	results := make(chan result, 2)
+
+	results <- result{
+		message: queue.Message{
+			ID:      "success",
+			LeaseID: "lease-success",
+		},
+	}
+
+	results <- result{
+		message: queue.Message{
+			ID:      "failure",
+			LeaseID: "lease-failure",
+		},
+		err: errors.New("temporary failure"),
+	}
+
+	if err := c.resolveBatch(context.Background(), 2, results); err != nil {
+		t.Fatalf("resolveBatch failed: %v", err)
+	}
+
+	got := metricsOutput(t, m)
+
+	expected := []string{
+		`fluxion_events_acked_total{transport="cloudflare"} 1`,
+		`fluxion_events_retried_total{failure_kind="retryable",transport="cloudflare"} 1`,
+	}
+
+	for _, metric := range expected {
+		if !strings.Contains(got, metric) {
+			t.Errorf("expected metric %q in output:\n%s", metric, got)
+		}
+	}
+}
+
+func TestResolveBatchDoesNotRecordMetricsOnResolutionFailure(t *testing.T) {
+	fake := &fakeQueue{
+		resolveErr: errors.New("simulated Cloudflare API failure"),
+	}
+
+	m := fluxionmetrics.New()
+
+	c := &Consumer{
+		queue:   fake,
+		metrics: m,
+	}
+
+	results := make(chan result, 1)
+	results <- result{
+		message: queue.Message{
+			ID:      "success",
+			LeaseID: "lease-success",
+		},
+	}
+
+	if err := c.resolveBatch(context.Background(), 1, results); err == nil {
+		t.Fatal("expected resolution error")
+	}
+
+	got := metricsOutput(t, m)
+
+	if strings.Contains(got, `fluxion_events_acked_total{transport="cloudflare"}`) {
+		t.Errorf("ACK metric should not be recorded after failed resolution:\n%s", got)
+	}
+}
+
+func (q *pollTestQueue) Pull(
+	ctx context.Context,
+	batchSize int,
+	visibilityTimeoutMs int,
+) ([]queue.Message, int, error) {
+	messages := q.messages
+	q.messages = nil
+	return messages, 0, nil
+}
+
+func (q *pollTestQueue) Resolve(
+	ctx context.Context,
+	ackLeaseIDs []string,
+	retries []queue.Retry,
+) error {
+	q.cancel()
+	return nil
+}
+
+func TestPollRecordsReceivedMessages(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	eventBody := `{
+        "id": "evt_received_metrics",
+        "event": "user.created",
+        "userId": "user-123"
+    }`
+
+	fake := &pollTestQueue{
+		messages: []queue.Message{
+			{
+				ID:      "message-received",
+				Body:    eventBody,
+				LeaseID: "lease-received",
+			},
+		},
+		cancel: cancel,
+	}
+
+	m := fluxionmetrics.New()
+
+	c := &Consumer{
+		queue: fake,
+		handler: NewHandler(
+			&recordingProcessor{},
+			idempotency.NewMemoryStore(),
+		),
+		workers:   1,
+		batchSize: 1,
+		metrics:   m,
+	}
+
+	jobs := make(chan job, 1)
+	results := make(chan result, 1)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+
+	go c.worker(ctx, jobs, results, &wg)
+
+	err := c.poll(ctx, jobs, results)
+
+	close(jobs)
+	wg.Wait()
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context cancellation, got %v", err)
+	}
+
+	got := metricsOutput(t, m)
+
+	expected := `fluxion_events_received_total{transport="cloudflare"} 1`
+
+	if !strings.Contains(got, expected) {
+		t.Fatalf("expected metric %q in output:\n%s", expected, got)
+	}
 }
 
 func (s *failingRenewStore) Renew(

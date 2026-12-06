@@ -18,6 +18,7 @@ import (
 	"github.com/notshriyansh/fluxion/consumer/consumer"
 	kafkaconsumer "github.com/notshriyansh/fluxion/consumer/consumer/kafka"
 	"github.com/notshriyansh/fluxion/consumer/idempotency"
+	fluxionmetrics "github.com/notshriyansh/fluxion/consumer/metrics"
 	"github.com/notshriyansh/fluxion/consumer/processor"
 	"github.com/notshriyansh/fluxion/consumer/queue"
 )
@@ -67,6 +68,8 @@ func run() error {
 
 	log.Println("connected to PostgreSQL")
 
+	appMetrics := fluxionmetrics.New()
+
 	idempotencyStore, err := idempotency.NewPostgresStore(pool, claimLease)
 	if err != nil {
 		return fmt.Errorf("initialize PostgreSQL idempotency store: %w", err)
@@ -75,7 +78,11 @@ func run() error {
 	eventProcessor := processor.NewEventProcessor()
 	handler := consumer.NewHandler(eventProcessor, idempotencyStore)
 
-	eventConsumer, closeConsumer, err := newEventConsumer(startupCtx, handler)
+	eventConsumer, closeConsumer, err := newEventConsumer(
+		startupCtx,
+		handler,
+		appMetrics,
+	)
 	if err != nil {
 		return err
 	}
@@ -87,6 +94,8 @@ func run() error {
 	}()
 
 	mux := http.NewServeMux()
+
+	mux.Handle("/metrics", appMetrics.Handler())
 
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -180,6 +189,7 @@ func run() error {
 func newEventConsumer(
 	ctx context.Context,
 	handler *consumer.Handler,
+	appMetrics *fluxionmetrics.Metrics,
 ) (eventRunner, func(), error) {
 	transport := strings.ToLower(strings.TrimSpace(os.Getenv("TRANSPORT")))
 	if transport == "" {
@@ -205,7 +215,7 @@ func newEventConsumer(
 			handler,
 			consumerWorkers,
 			batchSize,
-		)
+		).WithMetrics(appMetrics)
 
 		log.Println("using Cloudflare Queue transport")
 
@@ -255,6 +265,8 @@ func newEventConsumer(
 			client.Close()
 			return nil, nil, fmt.Errorf("create Kafka consumer: %w", err)
 		}
+
+		eventConsumer.WithMetrics(appMetrics)
 
 		log.Printf(
 			"using Kafka transport (brokers=%v, topic=%s, group=%s)",

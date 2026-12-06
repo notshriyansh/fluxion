@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/notshriyansh/fluxion/consumer/idempotency"
+	fluxionmetrics "github.com/notshriyansh/fluxion/consumer/metrics"
 	"github.com/notshriyansh/fluxion/consumer/processor"
 	"github.com/notshriyansh/fluxion/consumer/queue"
 )
@@ -37,6 +38,7 @@ type Consumer struct {
 	handler   *Handler
 	workers   int
 	batchSize int
+	metrics   *fluxionmetrics.Metrics
 }
 
 func New(
@@ -70,6 +72,11 @@ func NewWithHandler(
 	}
 }
 
+func (c *Consumer) WithMetrics(m *fluxionmetrics.Metrics) *Consumer {
+	c.metrics = m
+	return c
+}
+
 type job struct {
 	message queue.Message
 }
@@ -77,6 +84,10 @@ type job struct {
 type result struct {
 	message queue.Message
 	err     error
+}
+
+func failureKindLabel(kind FailureKind) string {
+	return kind.String()
 }
 
 func (c *Consumer) Run(ctx context.Context) error {
@@ -123,12 +134,33 @@ func (c *Consumer) worker(
 				return
 			}
 
-			message := currentJob.message
-			err := c.handler.Handle(ctx, message.Body)
+			if c.metrics != nil {
+				c.metrics.IncActiveWorkers("cloudflare")
+			}
+
+			started := time.Now()
+			err := c.handler.Handle(ctx, currentJob.message.Body)
+			duration := time.Since(started)
+
+			if c.metrics != nil {
+				c.metrics.DecActiveWorkers("cloudflare")
+				c.metrics.RecordProcessingDuration("cloudflare", duration)
+
+				if err == nil {
+					c.metrics.RecordProcessed("cloudflare")
+				} else {
+					kind := ClassifyFailure(err)
+					c.metrics.RecordFailed("cloudflare", failureKindLabel(kind))
+
+					if kind == FailureDeferred {
+						c.metrics.RecordDeferred("cloudflare")
+					}
+				}
+			}
 
 			select {
 			case results <- result{
-				message: message,
+				message: currentJob.message,
 				err:     err,
 			}:
 			case <-ctx.Done():
@@ -157,6 +189,12 @@ func (c *Consumer) poll(
 		)
 		if err != nil {
 			return fmt.Errorf("pull messages: %w", err)
+		}
+
+		if c.metrics != nil {
+			for range messages {
+				c.metrics.RecordReceived("cloudflare")
+			}
 		}
 
 		if len(messages) == 0 {
@@ -193,6 +231,8 @@ func (c *Consumer) resolveBatch(
 	var ackLeaseIDs []string
 	var retries []queue.Retry
 
+	retryCounts := make(map[string]int)
+
 	for i := 0; i < expected; i++ {
 		select {
 		case <-ctx.Done():
@@ -219,22 +259,18 @@ func (c *Consumer) resolveBatch(
 
 			switch kind {
 			case FailureRetryable:
-				// Transient failure: retry normally.
 			case FailurePermanent:
-				// Do not ACK or discard. Let the configured queue
-				// retry limit eventually move this message to the DLQ.
 			case FailureDeferred:
-				// Another worker owns the idempotency claim.
-				// Back off to reduce repeated contention.
 				delaySeconds = deferredRetryDelaySeconds
 			default:
-				// Defensive fallback for an unknown classification.
 				log.Printf(
 					"unknown failure classification: id=%s kind=%d; retrying",
 					message.ID,
 					kind,
 				)
 			}
+
+			retryCounts[failureKindLabel(kind)]++
 
 			retries = append(retries, queue.Retry{
 				LeaseID:      message.LeaseID,
@@ -249,6 +285,18 @@ func (c *Consumer) resolveBatch(
 
 	if err := c.queue.Resolve(ctx, ackLeaseIDs, retries); err != nil {
 		return fmt.Errorf("resolve messages: %w", err)
+	}
+
+	if c.metrics != nil {
+		for range ackLeaseIDs {
+			c.metrics.RecordAcked("cloudflare")
+		}
+
+		for failureKind, count := range retryCounts {
+			for range count {
+				c.metrics.RecordRetried("cloudflare", failureKind)
+			}
+		}
 	}
 
 	log.Printf(

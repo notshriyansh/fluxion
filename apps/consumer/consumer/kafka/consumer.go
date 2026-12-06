@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"time"
 
+	coreconsumer "github.com/notshriyansh/fluxion/consumer/consumer"
+	fluxionmetrics "github.com/notshriyansh/fluxion/consumer/metrics"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
@@ -72,6 +75,7 @@ type Consumer struct {
 	client         kafkaClient
 	handler        EventHandler
 	maxPollRecords int
+	metrics        *fluxionmetrics.Metrics
 }
 
 func New(client *kgo.Client, handler EventHandler) (*Consumer, error) {
@@ -98,6 +102,11 @@ func newConsumer(client kafkaClient, handler EventHandler) (*Consumer, error) {
 	}, nil
 }
 
+func (c *Consumer) WithMetrics(m *fluxionmetrics.Metrics) *Consumer {
+	c.metrics = m
+	return c
+}
+
 func (c *Consumer) Run(ctx context.Context) error {
 	for {
 		if err := ctx.Err(); err != nil {
@@ -122,6 +131,14 @@ func (c *Consumer) processFetches(
 	ctx context.Context,
 	partitions []partitionFetch,
 ) error {
+	if c.metrics != nil {
+		for _, partition := range partitions {
+			for range partition.records {
+				c.metrics.RecordReceived("kafka")
+			}
+		}
+	}
+
 	for _, partition := range partitions {
 		if len(partition.records) > 0 {
 			defer c.client.AllowRebalance()
@@ -145,23 +162,22 @@ func (c *Consumer) processFetches(
 
 		index, exists := partitionIndexes[key]
 		if !exists {
-			index = len(merged)
-			partitionIndexes[key] = index
-
-			merged = append(merged, partitionFetch{
-				topic:     partition.topic,
-				partition: partition.partition,
-			})
+			partitionIndexes[key] = len(merged)
+			merged = append(merged, partition)
+			continue
 		}
 
 		merged[index].records = append(
 			merged[index].records,
 			partition.records...,
 		)
-		merged[index].err = errors.Join(
-			merged[index].err,
-			partition.err,
-		)
+
+		if partition.err != nil {
+			merged[index].err = errors.Join(
+				merged[index].err,
+				partition.err,
+			)
+		}
 	}
 
 	sort.Slice(merged, func(i, j int) bool {
@@ -179,13 +195,38 @@ func (c *Consumer) processFetches(
 	}
 
 	var recordsToCommit []*kgo.Record
+	var recordsToAcknowledge int
 	var processingErr error
 
 	for _, partition := range merged {
 		var lastSuccessful *kgo.Record
 
 		for _, record := range partition.records {
-			if err := c.handler.Handle(ctx, string(record.Value)); err != nil {
+			if c.metrics != nil {
+				c.metrics.IncActiveWorkers("kafka")
+			}
+
+			started := time.Now()
+			err := c.handler.Handle(ctx, string(record.Value))
+			duration := time.Since(started)
+
+			if c.metrics != nil {
+				c.metrics.DecActiveWorkers("kafka")
+				c.metrics.RecordProcessingDuration("kafka", duration)
+
+				if err == nil {
+					c.metrics.RecordProcessed("kafka")
+				} else {
+					kind := coreconsumer.ClassifyFailure(err)
+					c.metrics.RecordFailed("kafka", kind.String())
+
+					if kind == coreconsumer.FailureDeferred {
+						c.metrics.RecordDeferred("kafka")
+					}
+				}
+			}
+
+			if err != nil {
 				processingErr = errors.Join(
 					processingErr,
 					fmt.Errorf(
@@ -200,6 +241,7 @@ func (c *Consumer) processFetches(
 			}
 
 			lastSuccessful = record
+			recordsToAcknowledge++
 		}
 
 		if lastSuccessful != nil {
@@ -222,6 +264,12 @@ func (c *Consumer) processFetches(
 	if len(recordsToCommit) > 0 {
 		if err := c.client.CommitRecords(ctx, recordsToCommit...); err != nil {
 			return fmt.Errorf("commit Kafka offsets: %w", err)
+		}
+
+		if c.metrics != nil {
+			for range recordsToAcknowledge {
+				c.metrics.RecordAcked("kafka")
+			}
 		}
 	}
 
