@@ -62,6 +62,49 @@ func TestValidateConfig(t *testing.T) {
 			},
 			wantErr: true,
 		},
+		{
+			name: "Kafka config without brokers",
+			config: Config{
+				Transport:  "kafka",
+				KafkaTopic: "fluxion.events.test",
+				Events:     10,
+				Workers:    2,
+				Timeout:    5 * time.Second,
+			},
+			wantErr: true,
+		},
+		{
+			name: "Kafka config without topic",
+			config: Config{
+				Transport:    "kafka",
+				KafkaBrokers: []string{"localhost:9092"},
+				Events:       10,
+				Workers:      2,
+				Timeout:      5 * time.Second,
+			},
+			wantErr: true,
+		},
+		{
+			name: "valid Kafka config",
+			config: Config{
+				Transport:    "kafka",
+				KafkaBrokers: []string{"localhost:9092"},
+				KafkaTopic:   "fluxion.events.test",
+				Events:       10,
+				Workers:      2,
+				Timeout:      5 * time.Second,
+			},
+		},
+		{
+			name: "unsupported transport",
+			config: Config{
+				Transport: "rabbitmq",
+				Events:    10,
+				Workers:   2,
+				Timeout:   5 * time.Second,
+			},
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -100,7 +143,7 @@ func TestPublishRequiresHTTP202(t *testing.T) {
 				UserID: "test-user-1",
 			}
 
-			err := publish(t.Context(), client, server.URL, payload)
+			err := publishHTTP(t.Context(), client, server.URL, payload)
 
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("publish() error = %v, wantErr %v", err, tt.wantErr)
@@ -149,7 +192,11 @@ func TestGenerateAccountsForEveryEvent(t *testing.T) {
 		Timeout:   5 * time.Second,
 	}
 
-	summary := generate(t.Context(), server.Client(), cfg, "test-run")
+	publisher := &httpPublisher{
+		client:    server.Client(),
+		targetURL: server.URL,
+	}
+	summary := generate(t.Context(), publisher, cfg, "test-run")
 
 	if summary.Total != eventCount {
 		t.Errorf("total = %d, want %d", summary.Total, eventCount)
@@ -192,7 +239,11 @@ func TestGenerateCountsFailedRequests(t *testing.T) {
 		Timeout:   5 * time.Second,
 	}
 
-	summary := generate(t.Context(), server.Client(), cfg, "failure-test")
+	publisher := &httpPublisher{
+		client:    server.Client(),
+		targetURL: server.URL,
+	}
+	summary := generate(t.Context(), publisher, cfg, "failure-test")
 
 	if summary.Succeeded != 9 {
 		t.Errorf("succeeded = %d, want 9", summary.Succeeded)

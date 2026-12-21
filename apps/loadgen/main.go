@@ -14,13 +14,18 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 type Config struct {
-	TargetURL string
-	Events    int
-	Workers   int
-	Timeout   time.Duration
+	Transport    string
+	TargetURL    string
+	KafkaBrokers []string
+	KafkaTopic   string
+	Events       int
+	Workers      int
+	Timeout      time.Duration
 }
 
 type EventPayload struct {
@@ -35,23 +40,102 @@ type Result struct {
 }
 
 type Summary struct {
-	Total             int      `json:"total"`
-	Succeeded         int      `json:"succeeded"`
-	Failed            int      `json:"failed"`
-	Elapsed           string   `json:"elapsed"`
-	ElapsedSeconds    float64  `json:"elapsed_seconds"`
-	RequestsPerSecond float64  `json:"requests_per_second"`
-	Failures          []Result `json:"failures,omitempty"`
+	Total                int      `json:"total"`
+	Succeeded            int      `json:"succeeded"`
+	Failed               int      `json:"failed"`
+	Elapsed              string   `json:"elapsed"`
+	ElapsedSeconds       float64  `json:"elapsed_seconds"`
+	PublishRatePerSecond float64  `json:"publish_rate_per_second"`
+	Failures             []Result `json:"failures,omitempty"`
+}
+
+type eventPublisher interface {
+	Publish(ctx context.Context, payload EventPayload) error
+	Close()
+}
+
+type httpPublisher struct {
+	client    *http.Client
+	targetURL string
+}
+
+func (p *httpPublisher) Publish(ctx context.Context, payload EventPayload) error {
+	return publishHTTP(ctx, p.client, p.targetURL, payload)
+}
+
+func (p *httpPublisher) Close() {}
+
+type kafkaPublisher struct {
+	client  *kgo.Client
+	topic   string
+	timeout time.Duration
+}
+
+func newKafkaPublisher(cfg Config) (*kafkaPublisher, error) {
+	client, err := kgo.NewClient(
+		kgo.SeedBrokers(cfg.KafkaBrokers...),
+		kgo.RequiredAcks(kgo.AllISRAcks()),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create Kafka producer: %w", err)
+	}
+
+	return &kafkaPublisher{
+		client:  client,
+		topic:   cfg.KafkaTopic,
+		timeout: cfg.Timeout,
+	}, nil
+}
+
+func (p *kafkaPublisher) Publish(ctx context.Context, payload EventPayload) error {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("marshal event: %w", err)
+	}
+
+	publishCtx, cancel := context.WithTimeout(ctx, p.timeout)
+	defer cancel()
+
+	record := &kgo.Record{
+		Topic: p.topic,
+		Key:   []byte(payload.UserID),
+		Value: body,
+	}
+
+	if err := p.client.ProduceSync(publishCtx, record).FirstErr(); err != nil {
+		return fmt.Errorf("publish Kafka record: %w", err)
+	}
+
+	return nil
+}
+
+func (p *kafkaPublisher) Close() {
+	p.client.Close()
 }
 
 func main() {
 	cfg := Config{}
 
-	flag.StringVar(&cfg.TargetURL, "url", "https://fluxion-api.shriyansh707.workers.dev/v1/events", "Producer endpoint URL")
+	defaultBrokers := strings.TrimSpace(os.Getenv("KAFKA_BROKERS"))
+	defaultTopic := strings.TrimSpace(os.Getenv("KAFKA_TOPIC"))
+
+	flag.StringVar(&cfg.Transport, "transport", "cloudflare", "Publishing transport: cloudflare or kafka")
+	flag.StringVar(&cfg.TargetURL, "url", "https://fluxion-api.shriyansh707.workers.dev/v1/events", "HTTP producer endpoint URL")
+	flag.StringVar(&cfg.KafkaTopic, "topic", defaultTopic, "Kafka topic")
+	flag.StringVar(&defaultBrokers, "brokers", defaultBrokers, "Comma-separated Kafka broker addresses")
 	flag.IntVar(&cfg.Events, "events", 100, "Number of events to publish")
 	flag.IntVar(&cfg.Workers, "workers", 10, "Concurrent publishing workers")
-	flag.DurationVar(&cfg.Timeout, "timeout", 10*time.Second, "HTTP request timeout")
+	flag.DurationVar(&cfg.Timeout, "timeout", 10*time.Second, "Per-publish timeout")
 	flag.Parse()
+
+	if defaultBrokers != "" {
+		for _, broker := range strings.Split(defaultBrokers, ",") {
+			broker = strings.TrimSpace(broker)
+			if broker != "" {
+				cfg.KafkaBrokers = append(cfg.KafkaBrokers, broker)
+			}
+		}
+	}
 
 	if err := validateConfig(cfg); err != nil {
 		fmt.Fprintln(os.Stderr, "configuration error:", err)
@@ -64,19 +148,36 @@ func main() {
 		os.Exit(1)
 	}
 
-	client := &http.Client{
-		Timeout: cfg.Timeout,
+	var publisher eventPublisher
+
+	switch cfg.Transport {
+	case "cloudflare":
+		publisher = &httpPublisher{
+			client: &http.Client{
+				Timeout: cfg.Timeout,
+			},
+			targetURL: cfg.TargetURL,
+		}
+	case "kafka":
+		kafka, err := newKafkaPublisher(cfg)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "initialize Kafka publisher:", err)
+			os.Exit(1)
+		}
+		publisher = kafka
 	}
 
+	defer publisher.Close()
+
 	started := time.Now()
-	summary := generate(context.Background(), client, cfg, runID)
+	summary := generate(context.Background(), publisher, cfg, runID)
 	elapsed := time.Since(started)
 
 	summary.Elapsed = elapsed.String()
 	summary.ElapsedSeconds = elapsed.Seconds()
 
 	if elapsed > 0 {
-		summary.RequestsPerSecond = float64(summary.Succeeded) / elapsed.Seconds()
+		summary.PublishRatePerSecond = float64(summary.Succeeded) / elapsed.Seconds()
 	}
 
 	encoder := json.NewEncoder(os.Stdout)
@@ -92,9 +193,23 @@ func main() {
 }
 
 func validateConfig(cfg Config) error {
+	switch cfg.Transport {
+	case "", "cloudflare":
+		if cfg.TargetURL == "" {
+			return fmt.Errorf("url cannot be empty")
+		}
+	case "kafka":
+		if len(cfg.KafkaBrokers) == 0 {
+			return fmt.Errorf("at least one Kafka broker is required")
+		}
+		if cfg.KafkaTopic == "" {
+			return fmt.Errorf("Kafka topic cannot be empty")
+		}
+	default:
+		return fmt.Errorf("unsupported transport %q", cfg.Transport)
+	}
+
 	switch {
-	case cfg.TargetURL == "":
-		return fmt.Errorf("url cannot be empty")
 	case cfg.Events <= 0:
 		return fmt.Errorf("events must be positive")
 	case cfg.Workers <= 0:
@@ -108,7 +223,7 @@ func validateConfig(cfg Config) error {
 
 func generate(
 	ctx context.Context,
-	client *http.Client,
+	publisher eventPublisher,
 	cfg Config,
 	runID string,
 ) Summary {
@@ -124,7 +239,7 @@ func generate(
 			defer workers.Done()
 
 			for payload := range jobs {
-				err := publish(ctx, client, cfg.TargetURL, payload)
+				err := publisher.Publish(ctx, payload)
 
 				result := Result{
 					EventID: payload.ID,
@@ -171,7 +286,7 @@ func generate(
 	return summary
 }
 
-func publish(
+func publishHTTP(
 	ctx context.Context,
 	client *http.Client,
 	targetURL string,
