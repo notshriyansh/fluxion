@@ -6,7 +6,9 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	coreconsumer "github.com/notshriyansh/fluxion/consumer/consumer"
 	fluxionmetrics "github.com/notshriyansh/fluxion/consumer/metrics"
@@ -15,10 +17,14 @@ import (
 
 type fakeKafkaClient struct {
 	partitions []partitionFetch
+	polls      [][]partitionFetch
+	pollCalls  int
 	committed  []*kgo.Record
 	commitErr  error
 	allowCalls int
 	closeCalls int
+	offsets    map[string]map[int32]kgo.EpochOffset
+	callOrder  []string
 	onPoll     func()
 }
 
@@ -26,8 +32,16 @@ func (f *fakeKafkaClient) PollRecords(
 	ctx context.Context,
 	maxPollRecords int,
 ) []partitionFetch {
+	f.pollCalls++
+
 	if f.onPoll != nil {
 		f.onPoll()
+	}
+
+	if len(f.polls) > 0 {
+		partitions := f.polls[0]
+		f.polls = f.polls[1:]
+		return partitions
 	}
 
 	return f.partitions
@@ -37,6 +51,8 @@ func (f *fakeKafkaClient) CommitRecords(
 	_ context.Context,
 	records ...*kgo.Record,
 ) error {
+	f.callOrder = append(f.callOrder, "commit")
+
 	if f.commitErr != nil {
 		return f.commitErr
 	}
@@ -46,6 +62,7 @@ func (f *fakeKafkaClient) CommitRecords(
 }
 
 func (f *fakeKafkaClient) AllowRebalance() {
+	f.callOrder = append(f.callOrder, "allow-rebalance")
 	f.allowCalls++
 }
 
@@ -53,10 +70,50 @@ func (f *fakeKafkaClient) CloseAllowingRebalance() {
 	f.closeCalls++
 }
 
+func (f *fakeKafkaClient) SetOffsets(
+	offsets map[string]map[int32]kgo.EpochOffset,
+) {
+	f.callOrder = append(f.callOrder, "set-offsets")
+	f.offsets = offsets
+}
+
 type fakeEventHandler struct {
 	bodies     []string
 	failOn     string
 	handlerErr error
+}
+
+type concurrentEventHandler struct {
+	active    atomic.Int32
+	maxActive atomic.Int32
+	calls     atomic.Int32
+	started   chan struct{}
+	release   chan struct{}
+}
+
+func (h *concurrentEventHandler) Handle(
+	ctx context.Context,
+	body string,
+) error {
+	active := h.active.Add(1)
+	defer h.active.Add(-1)
+
+	for {
+		previous := h.maxActive.Load()
+		if active <= previous || h.maxActive.CompareAndSwap(previous, active) {
+			break
+		}
+	}
+
+	h.calls.Add(1)
+	h.started <- struct{}{}
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-h.release:
+		return nil
+	}
 }
 
 func (f *fakeEventHandler) Handle(
@@ -329,7 +386,7 @@ func TestProcessFetchesCommitsLastSuccessfulRecord(t *testing.T) {
 		t.Errorf("committed offset = %d, want 11", got)
 	}
 
-	if client.allowCalls != 1 {
+	if client.allowCalls != 0 {
 		t.Errorf("AllowRebalance() calls = %d, want 1", client.allowCalls)
 	}
 }
@@ -378,7 +435,7 @@ func TestProcessFetchesStopsPartitionAfterFailure(t *testing.T) {
 		t.Errorf("committed offset = %d, want 10", got)
 	}
 
-	if client.allowCalls != 1 {
+	if client.allowCalls != 0 {
 		t.Errorf("AllowRebalance() calls = %d, want 1", client.allowCalls)
 	}
 }
@@ -428,7 +485,7 @@ func TestProcessFetchesMakesProgressAcrossPartitions(t *testing.T) {
 		t.Errorf("committed partition = %d, want 1", got)
 	}
 
-	if client.allowCalls != 1 {
+	if client.allowCalls != 0 {
 		t.Errorf("AllowRebalance() calls = %d, want 1", client.allowCalls)
 	}
 }
@@ -459,7 +516,7 @@ func TestProcessFetchesReleasesRebalanceAfterCommitFailure(t *testing.T) {
 		t.Fatalf("processFetches() error = %v, want %v", err, commitErr)
 	}
 
-	if client.allowCalls != 1 {
+	if client.allowCalls != 0 {
 		t.Errorf("AllowRebalance() calls = %d, want 1", client.allowCalls)
 	}
 }
@@ -507,6 +564,114 @@ func TestProcessFetchesSortsRecordsAcrossFetches(t *testing.T) {
 
 	if got := client.committed[0].Offset; got != 13 {
 		t.Fatalf("committed offset = %d, want 13", got)
+	}
+}
+
+func TestRunRecoversDeferredEvent(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	successful := newTestRecord(
+		"fluxion.events",
+		0,
+		9,
+		"successful",
+	)
+
+	deferred := newTestRecord(
+		"fluxion.events",
+		0,
+		10,
+		"deferred",
+	)
+	deferred.LeaderEpoch = 7
+
+	client := &fakeKafkaClient{
+		polls: [][]partitionFetch{
+			{
+				{
+					topic:     "fluxion.events",
+					partition: 0,
+					records: []*kgo.Record{
+						successful,
+						deferred,
+					},
+				},
+			},
+			nil,
+		},
+	}
+
+	client.onPoll = func() {
+		if client.pollCalls == 2 {
+			cancel()
+		}
+	}
+
+	handler := &fakeEventHandler{
+		failOn:     "deferred",
+		handlerErr: coreconsumer.ErrDeferred,
+	}
+
+	eventConsumer, err := newConsumer(client, handler)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := eventConsumer.WithDeferredRetryDelay(0); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := eventConsumer.Run(ctx); err != nil {
+		t.Fatalf("Run() error = %v, want nil", err)
+	}
+
+	if len(client.committed) != 1 {
+		t.Fatalf(
+			"committed records = %d, want 1",
+			len(client.committed),
+		)
+	}
+
+	if client.committed[0].Offset != 9 {
+		t.Fatalf(
+			"committed offset = %d, want 9",
+			client.committed[0].Offset,
+		)
+	}
+
+	offset, ok := client.offsets["fluxion.events"][0]
+	if !ok {
+		t.Fatal("deferred partition offset was not reset")
+	}
+
+	if offset.Offset != 10 {
+		t.Fatalf("reset offset = %d, want 10", offset.Offset)
+	}
+
+	if offset.Epoch != 7 {
+		t.Fatalf("leader epoch = %d, want 7", offset.Epoch)
+	}
+
+	expectedOrder := []string{
+		"commit",
+		"set-offsets",
+		"allow-rebalance",
+	}
+
+	if !reflect.DeepEqual(client.callOrder, expectedOrder) {
+		t.Fatalf(
+			"call order = %v, want %v",
+			client.callOrder,
+			expectedOrder,
+		)
+	}
+
+	if client.allowCalls != 1 {
+		t.Fatalf(
+			"AllowRebalance() calls = %d, want 1",
+			client.allowCalls,
+		)
 	}
 }
 
@@ -621,5 +786,110 @@ func TestCloseClosesClient(t *testing.T) {
 
 	if client.closeCalls != 1 {
 		t.Errorf("CloseAllowingRebalance() calls = %d, want 1", client.closeCalls)
+	}
+}
+
+func TestProcessFetchesProcessesPartitionsConcurrently(t *testing.T) {
+	client := &fakeKafkaClient{
+		partitions: []partitionFetch{
+			{
+				topic:     "fluxion.events",
+				partition: 0,
+				records: []*kgo.Record{
+					newTestRecord("fluxion.events", 0, 10, "event-0"),
+				},
+			},
+			{
+				topic:     "fluxion.events",
+				partition: 1,
+				records: []*kgo.Record{
+					newTestRecord("fluxion.events", 1, 20, "event-1"),
+				},
+			},
+			{
+				topic:     "fluxion.events",
+				partition: 2,
+				records: []*kgo.Record{
+					newTestRecord("fluxion.events", 2, 30, "event-2"),
+				},
+			},
+		},
+	}
+
+	handler := &concurrentEventHandler{
+		started: make(chan struct{}, 3),
+		release: make(chan struct{}),
+	}
+
+	consumer, err := newConsumer(client, handler)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	consumer, err = consumer.WithWorkers(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan error, 1)
+
+	go func() {
+		done <- consumer.processFetches(context.Background(), client.partitions)
+	}()
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-handler.started:
+		case <-time.After(2 * time.Second):
+			close(handler.release)
+			t.Fatal("timed out waiting for concurrent partition processing")
+		}
+	}
+
+	if got := handler.maxActive.Load(); got != 2 {
+		close(handler.release)
+		t.Fatalf("maximum concurrent handlers = %d, want 2", got)
+	}
+
+	close(handler.release)
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("processFetches() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for partition processing to finish")
+	}
+
+	if got := handler.calls.Load(); got != 3 {
+		t.Errorf("processed records = %d, want 3", got)
+	}
+
+	if got := handler.maxActive.Load(); got != 2 {
+		t.Errorf("maximum concurrent handlers = %d, want 2", got)
+	}
+
+	if got := len(client.committed); got != 3 {
+		t.Errorf("committed records = %d, want 3", got)
+	}
+
+	if client.allowCalls != 0 {
+		t.Errorf("AllowRebalance() calls = %d, want 1", client.allowCalls)
+	}
+}
+
+func TestWithWorkersRejectsNonPositiveValues(t *testing.T) {
+	client := &fakeKafkaClient{}
+
+	consumer, err := newConsumer(client, &fakeEventHandler{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, workers := range []int{0, -1} {
+		if _, err := consumer.WithWorkers(workers); err == nil {
+			t.Errorf("WithWorkers(%d) expected an error", workers)
+		}
 	}
 }

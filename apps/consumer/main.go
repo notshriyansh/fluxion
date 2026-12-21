@@ -76,7 +76,7 @@ func run() error {
 
 	eventProcessor := processor.NewEventProcessorWithOptions(
 		cfg.ProcessingDelay,
-		true,
+		false,
 	)
 	handler := consumer.NewHandler(eventProcessor, idempotencyStore)
 
@@ -276,6 +276,23 @@ func newEventConsumer(
 		if err != nil {
 			client.Close()
 			return nil, nil, fmt.Errorf("create Kafka consumer: %w", err)
+		}
+
+		eventConsumer, err = eventConsumer.WithWorkers(cfg.WorkerCount)
+		if err != nil {
+			client.Close()
+			return nil, nil, fmt.Errorf("configure Kafka workers: %w", err)
+		}
+
+		eventConsumer, err = eventConsumer.WithDeferredRetryDelay(
+			cfg.DeferredRetryDelay,
+		)
+		if err != nil {
+			client.Close()
+			return nil, nil, fmt.Errorf(
+				"configure Kafka deferred retry delay: %w",
+				err,
+			)
 		}
 
 		eventConsumer.WithMetrics(appMetrics)
