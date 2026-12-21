@@ -15,19 +15,13 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/twmb/franz-go/pkg/kgo"
 
+	"github.com/notshriyansh/fluxion/consumer/config"
 	"github.com/notshriyansh/fluxion/consumer/consumer"
 	kafkaconsumer "github.com/notshriyansh/fluxion/consumer/consumer/kafka"
 	"github.com/notshriyansh/fluxion/consumer/idempotency"
 	fluxionmetrics "github.com/notshriyansh/fluxion/consumer/metrics"
 	"github.com/notshriyansh/fluxion/consumer/processor"
 	"github.com/notshriyansh/fluxion/consumer/queue"
-)
-
-const (
-	consumerWorkers = 10
-	batchSize       = 10
-	claimLease      = 30 * time.Second
-	startupTimeout  = 10 * time.Second
 )
 
 type eventRunner interface {
@@ -41,6 +35,11 @@ func main() {
 }
 
 func run() error {
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("load configuration: %w", err)
+	}
+
 	ctx, stop := signal.NotifyContext(
 		context.Background(),
 		os.Interrupt,
@@ -48,7 +47,7 @@ func run() error {
 	)
 	defer stop()
 
-	startupCtx, startupCancel := context.WithTimeout(ctx, startupTimeout)
+	startupCtx, startupCancel := context.WithTimeout(ctx, cfg.StartupTimeout)
 	defer startupCancel()
 
 	databaseURL := os.Getenv("DATABASE_URL")
@@ -70,18 +69,22 @@ func run() error {
 
 	appMetrics := fluxionmetrics.New()
 
-	idempotencyStore, err := idempotency.NewPostgresStore(pool, claimLease)
+	idempotencyStore, err := idempotency.NewPostgresStore(pool, cfg.ClaimLease)
 	if err != nil {
 		return fmt.Errorf("initialize PostgreSQL idempotency store: %w", err)
 	}
 
-	eventProcessor := processor.NewEventProcessor()
+	eventProcessor := processor.NewEventProcessorWithOptions(
+		cfg.ProcessingDelay,
+		false,
+	)
 	handler := consumer.NewHandler(eventProcessor, idempotencyStore)
 
 	eventConsumer, closeConsumer, err := newEventConsumer(
 		startupCtx,
 		handler,
 		appMetrics,
+		cfg,
 	)
 	if err != nil {
 		return err
@@ -104,7 +107,7 @@ func run() error {
 	})
 
 	server := &http.Server{
-		Addr:              ":8080",
+		Addr:              cfg.HTTPAddr,
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
@@ -112,7 +115,7 @@ func run() error {
 	serverErr := make(chan error, 1)
 
 	go func() {
-		log.Println("Fluxion consumer listening on :8080")
+		log.Printf("Fluxion consumer listening on %s", cfg.HTTPAddr)
 
 		err := server.ListenAndServe()
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -148,7 +151,7 @@ func run() error {
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(
 		context.Background(),
-		10*time.Second,
+		cfg.ShutdownTimeout,
 	)
 
 	if err := server.Shutdown(shutdownCtx); err != nil {
@@ -160,7 +163,7 @@ func run() error {
 	if !consumerFinished {
 		consumerShutdownCtx, consumerShutdownCancel := context.WithTimeout(
 			context.Background(),
-			10*time.Second,
+			cfg.ShutdownTimeout,
 		)
 
 		select {
@@ -190,13 +193,9 @@ func newEventConsumer(
 	ctx context.Context,
 	handler *consumer.Handler,
 	appMetrics *fluxionmetrics.Metrics,
+	cfg config.Config,
 ) (eventRunner, func(), error) {
-	transport := strings.ToLower(strings.TrimSpace(os.Getenv("TRANSPORT")))
-	if transport == "" {
-		transport = "cloudflare"
-	}
-
-	switch transport {
+	switch cfg.Transport {
 	case "cloudflare":
 		accountID := os.Getenv("CLOUDFLARE_ACCOUNT_ID")
 		queueID := os.Getenv("CLOUDFLARE_QUEUE_ID")
@@ -213,11 +212,24 @@ func newEventConsumer(
 		eventConsumer := consumer.NewWithHandler(
 			queueClient,
 			handler,
-			consumerWorkers,
-			batchSize,
+			cfg.WorkerCount,
+			cfg.BatchSize,
 		).WithMetrics(appMetrics)
 
-		log.Println("using Cloudflare Queue transport")
+		eventConsumer, err := eventConsumer.WithSettings(consumer.Settings{
+			VisibilityTimeout:  cfg.VisibilityTimeout,
+			RetryDelay:         cfg.RetryDelay,
+			DeferredRetryDelay: cfg.DeferredRetryDelay,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("configure Cloudflare consumer: %w", err)
+		}
+
+		log.Printf(
+			"using Cloudflare Queue transport (workers=%d, batch_size=%d)",
+			cfg.WorkerCount,
+			cfg.BatchSize,
+		)
 
 		return eventConsumer, func() {}, nil
 
@@ -266,6 +278,23 @@ func newEventConsumer(
 			return nil, nil, fmt.Errorf("create Kafka consumer: %w", err)
 		}
 
+		eventConsumer, err = eventConsumer.WithWorkers(cfg.WorkerCount)
+		if err != nil {
+			client.Close()
+			return nil, nil, fmt.Errorf("configure Kafka workers: %w", err)
+		}
+
+		eventConsumer, err = eventConsumer.WithDeferredRetryDelay(
+			cfg.DeferredRetryDelay,
+		)
+		if err != nil {
+			client.Close()
+			return nil, nil, fmt.Errorf(
+				"configure Kafka deferred retry delay: %w",
+				err,
+			)
+		}
+
 		eventConsumer.WithMetrics(appMetrics)
 
 		log.Printf(
@@ -280,7 +309,7 @@ func newEventConsumer(
 	default:
 		return nil, nil, fmt.Errorf(
 			"unsupported TRANSPORT %q: expected cloudflare or kafka",
-			transport,
+			cfg.Transport,
 		)
 	}
 }

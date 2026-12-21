@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"sync"
 	"time"
 
 	coreconsumer "github.com/notshriyansh/fluxion/consumer/consumer"
@@ -21,6 +22,7 @@ type EventHandler interface {
 type kafkaClient interface {
 	PollRecords(ctx context.Context, maxPollRecords int) []partitionFetch
 	CommitRecords(ctx context.Context, records ...*kgo.Record) error
+	SetOffsets(offsets map[string]map[int32]kgo.EpochOffset)
 	AllowRebalance()
 	CloseAllowingRebalance()
 }
@@ -34,6 +36,18 @@ type partitionFetch struct {
 
 type franzClient struct {
 	client *kgo.Client
+}
+
+type deferredKafkaError struct {
+	offsets map[string]map[int32]kgo.EpochOffset
+}
+
+func (e *deferredKafkaError) Error() string {
+	return "Kafka batch contains deferred events: " + coreconsumer.ErrDeferred.Error()
+}
+
+func (e *deferredKafkaError) Unwrap() error {
+	return coreconsumer.ErrDeferred
 }
 
 func (c *franzClient) PollRecords(
@@ -71,11 +85,19 @@ func (c *franzClient) CloseAllowingRebalance() {
 	c.client.CloseAllowingRebalance()
 }
 
+func (c *franzClient) SetOffsets(
+	offsets map[string]map[int32]kgo.EpochOffset,
+) {
+	c.client.SetOffsets(offsets)
+}
+
 type Consumer struct {
-	client         kafkaClient
-	handler        EventHandler
-	maxPollRecords int
-	metrics        *fluxionmetrics.Metrics
+	client             kafkaClient
+	handler            EventHandler
+	maxPollRecords     int
+	workers            int
+	metrics            *fluxionmetrics.Metrics
+	deferredRetryDelay time.Duration
 }
 
 func New(client *kgo.Client, handler EventHandler) (*Consumer, error) {
@@ -96,10 +118,56 @@ func newConsumer(client kafkaClient, handler EventHandler) (*Consumer, error) {
 	}
 
 	return &Consumer{
-		client:         client,
-		handler:        handler,
-		maxPollRecords: defaultMaxPollRecords,
+		client:             client,
+		handler:            handler,
+		maxPollRecords:     defaultMaxPollRecords,
+		workers:            1,
+		deferredRetryDelay: 5 * time.Second,
 	}, nil
+}
+
+func (c *Consumer) WithWorkers(workers int) (*Consumer, error) {
+	if workers <= 0 {
+		return nil, fmt.Errorf("Kafka worker count must be greater than zero")
+	}
+
+	c.workers = workers
+	return c, nil
+}
+
+func (c *Consumer) WithDeferredRetryDelay(delay time.Duration) (*Consumer, error) {
+	if delay < 0 {
+		return nil, fmt.Errorf("Kafka deferred retry delay cannot be negative")
+	}
+
+	c.deferredRetryDelay = delay
+	return c, nil
+}
+
+func hasRecords(partitions []partitionFetch) bool {
+	for _, partition := range partitions {
+		if len(partition.records) > 0 {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (c *Consumer) waitForDeferredRetry(ctx context.Context) error {
+	if c.deferredRetryDelay == 0 {
+		return nil
+	}
+
+	timer := time.NewTimer(c.deferredRetryDelay)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (c *Consumer) WithMetrics(m *fluxionmetrics.Metrics) *Consumer {
@@ -114,15 +182,33 @@ func (c *Consumer) Run(ctx context.Context) error {
 		}
 
 		partitions := c.client.PollRecords(ctx, c.maxPollRecords)
+		rebalanceBlocked := hasRecords(partitions)
 
 		err := c.processFetches(ctx, partitions)
+
+		var deferredErr *deferredKafkaError
+		isDeferred := errors.As(err, &deferredErr)
+
+		if isDeferred {
+			c.client.SetOffsets(deferredErr.offsets)
+		}
+
+		if rebalanceBlocked {
+			c.client.AllowRebalance()
+		}
 
 		if ctx.Err() != nil {
 			return nil
 		}
 
-		if err != nil {
+		if err != nil && !isDeferred {
 			return err
+		}
+
+		if isDeferred {
+			if err := c.waitForDeferredRetry(ctx); err != nil {
+				return nil
+			}
 		}
 	}
 }
@@ -136,13 +222,6 @@ func (c *Consumer) processFetches(
 			for range partition.records {
 				c.metrics.RecordReceived("kafka")
 			}
-		}
-	}
-
-	for _, partition := range partitions {
-		if len(partition.records) > 0 {
-			defer c.client.AllowRebalance()
-			break
 		}
 	}
 
@@ -190,75 +269,138 @@ func (c *Consumer) processFetches(
 
 	for i := range merged {
 		sort.SliceStable(merged[i].records, func(a, b int) bool {
-			return merged[i].records[a].Offset < merged[i].records[b].Offset
+			return merged[i].records[a].Offset <
+				merged[i].records[b].Offset
 		})
 	}
+
+	type partitionResult struct {
+		lastSuccessful    *kgo.Record
+		deferredRecord    *kgo.Record
+		recordsSuccessful int
+		err               error
+	}
+
+	outcomes := make([]partitionResult, len(merged))
+
+	workerLimit := c.workers
+	if workerLimit <= 0 {
+		workerLimit = 1
+	}
+
+	semaphore := make(chan struct{}, workerLimit)
+
+	var wg sync.WaitGroup
+
+	for i, partition := range merged {
+		semaphore <- struct{}{}
+		wg.Add(1)
+
+		go func(index int, partition partitionFetch) {
+			defer wg.Done()
+			defer func() {
+				<-semaphore
+			}()
+
+			outcome := partitionResult{}
+
+			for _, record := range partition.records {
+				if c.metrics != nil {
+					c.metrics.IncActiveWorkers("kafka")
+				}
+
+				started := time.Now()
+				err := c.handler.Handle(ctx, string(record.Value))
+				duration := time.Since(started)
+
+				if c.metrics != nil {
+					c.metrics.DecActiveWorkers("kafka")
+					c.metrics.RecordProcessingDuration("kafka", duration)
+
+					if err == nil {
+						c.metrics.RecordProcessed("kafka")
+					} else {
+						kind := coreconsumer.ClassifyFailure(err)
+						c.metrics.RecordFailed("kafka", kind.String())
+
+						if kind == coreconsumer.FailureDeferred {
+							c.metrics.RecordDeferred("kafka")
+						}
+					}
+				}
+
+				if err != nil {
+					kind := coreconsumer.ClassifyFailure(err)
+
+					if kind == coreconsumer.FailureDeferred {
+						outcome.deferredRecord = record
+						break
+					}
+
+					outcome.err = errors.Join(
+						outcome.err,
+						fmt.Errorf(
+							"process topic %q partition %d offset %d: %w",
+							record.Topic,
+							record.Partition,
+							record.Offset,
+							err,
+						),
+					)
+					break
+				}
+
+				outcome.lastSuccessful = record
+				outcome.recordsSuccessful++
+			}
+
+			if partition.err != nil {
+				outcome.err = errors.Join(
+					outcome.err,
+					fmt.Errorf(
+						"fetch topic %q partition %d: %w",
+						partition.topic,
+						partition.partition,
+						partition.err,
+					),
+				)
+			}
+
+			outcomes[index] = outcome
+		}(i, partition)
+	}
+
+	wg.Wait()
 
 	var recordsToCommit []*kgo.Record
 	var recordsToAcknowledge int
 	var processingErr error
 
-	for _, partition := range merged {
-		var lastSuccessful *kgo.Record
+	deferredOffsets := make(map[string]map[int32]kgo.EpochOffset)
 
-		for _, record := range partition.records {
-			if c.metrics != nil {
-				c.metrics.IncActiveWorkers("kafka")
-			}
-
-			started := time.Now()
-			err := c.handler.Handle(ctx, string(record.Value))
-			duration := time.Since(started)
-
-			if c.metrics != nil {
-				c.metrics.DecActiveWorkers("kafka")
-				c.metrics.RecordProcessingDuration("kafka", duration)
-
-				if err == nil {
-					c.metrics.RecordProcessed("kafka")
-				} else {
-					kind := coreconsumer.ClassifyFailure(err)
-					c.metrics.RecordFailed("kafka", kind.String())
-
-					if kind == coreconsumer.FailureDeferred {
-						c.metrics.RecordDeferred("kafka")
-					}
-				}
-			}
-
-			if err != nil {
-				processingErr = errors.Join(
-					processingErr,
-					fmt.Errorf(
-						"process topic %q partition %d offset %d: %w",
-						record.Topic,
-						record.Partition,
-						record.Offset,
-						err,
-					),
-				)
-				break
-			}
-
-			lastSuccessful = record
-			recordsToAcknowledge++
-		}
-
-		if lastSuccessful != nil {
-			recordsToCommit = append(recordsToCommit, lastSuccessful)
-		}
-
-		if partition.err != nil {
-			processingErr = errors.Join(
-				processingErr,
-				fmt.Errorf(
-					"fetch topic %q partition %d: %w",
-					partition.topic,
-					partition.partition,
-					partition.err,
-				),
+	for _, outcome := range outcomes {
+		if outcome.lastSuccessful != nil {
+			recordsToCommit = append(
+				recordsToCommit,
+				outcome.lastSuccessful,
 			)
 		}
+
+		if outcome.deferredRecord != nil {
+			record := outcome.deferredRecord
+
+			if deferredOffsets[record.Topic] == nil {
+				deferredOffsets[record.Topic] = make(map[int32]kgo.EpochOffset)
+			}
+
+			deferredOffsets[record.Topic][record.Partition] = kgo.EpochOffset{
+				Epoch:  record.LeaderEpoch,
+				Offset: record.Offset,
+			}
+		}
+
+		recordsToAcknowledge += outcome.recordsSuccessful
+		processingErr = errors.Join(processingErr, outcome.err)
 	}
 
 	if len(recordsToCommit) > 0 {
@@ -273,7 +415,17 @@ func (c *Consumer) processFetches(
 		}
 	}
 
-	return processingErr
+	if processingErr != nil {
+		return processingErr
+	}
+
+	if len(deferredOffsets) > 0 {
+		return &deferredKafkaError{
+			offsets: deferredOffsets,
+		}
+	}
+
+	return nil
 }
 
 func (c *Consumer) Close() {
