@@ -13,7 +13,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-const defaultMaxPollRecords = 100
+const defaultMaxPollRecords = 300
 
 type EventHandler interface {
 	Handle(ctx context.Context, body string) error
@@ -182,6 +182,33 @@ func (c *Consumer) Run(ctx context.Context) error {
 		}
 
 		partitions := c.client.PollRecords(ctx, c.maxPollRecords)
+
+		var totalRecords, nonEmptyPartitions int
+
+		for _, partition := range partitions {
+			count := len(partition.records)
+			if count == 0 {
+				continue
+			}
+
+			totalRecords += count
+			nonEmptyPartitions++
+
+			fmt.Printf(
+				"  partition=%d records=%d\n",
+				partition.partition,
+				count,
+			)
+		}
+
+		if totalRecords > 0 {
+			fmt.Printf(
+				"kafka poll: partitions=%d records=%d\n",
+				nonEmptyPartitions,
+				totalRecords,
+			)
+		}
+
 		rebalanceBlocked := hasRecords(partitions)
 
 		err := c.processFetches(ctx, partitions)

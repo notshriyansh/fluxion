@@ -81,6 +81,8 @@ type fakeEventHandler struct {
 	bodies     []string
 	failOn     string
 	handlerErr error
+	failOnce   bool
+	failedOnce bool
 }
 
 type concurrentEventHandler struct {
@@ -123,6 +125,14 @@ func (f *fakeEventHandler) Handle(
 	f.bodies = append(f.bodies, body)
 
 	if body == f.failOn {
+		if f.failOnce && f.failedOnce {
+			return nil
+		}
+
+		if f.failOnce {
+			f.failedOnce = true
+		}
+
 		return f.handlerErr
 	}
 
@@ -567,7 +577,7 @@ func TestProcessFetchesSortsRecordsAcrossFetches(t *testing.T) {
 	}
 }
 
-func TestRunRecoversDeferredEvent(t *testing.T) {
+func TestRunRetriesDeferredEventUntilSuccessful(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -598,7 +608,15 @@ func TestRunRecoversDeferredEvent(t *testing.T) {
 					},
 				},
 			},
-			nil,
+			{
+				{
+					topic:     "fluxion.events",
+					partition: 0,
+					records: []*kgo.Record{
+						deferred,
+					},
+				},
+			},
 		},
 	}
 
@@ -611,6 +629,7 @@ func TestRunRecoversDeferredEvent(t *testing.T) {
 	handler := &fakeEventHandler{
 		failOn:     "deferred",
 		handlerErr: coreconsumer.ErrDeferred,
+		failOnce:   true,
 	}
 
 	eventConsumer, err := newConsumer(client, handler)
@@ -626,17 +645,38 @@ func TestRunRecoversDeferredEvent(t *testing.T) {
 		t.Fatalf("Run() error = %v, want nil", err)
 	}
 
-	if len(client.committed) != 1 {
+	expectedBodies := []string{
+		"successful",
+		"deferred",
+		"deferred",
+	}
+
+	if !reflect.DeepEqual(handler.bodies, expectedBodies) {
 		t.Fatalf(
-			"committed records = %d, want 1",
+			"handled bodies = %v, want %v",
+			handler.bodies,
+			expectedBodies,
+		)
+	}
+
+	if len(client.committed) != 2 {
+		t.Fatalf(
+			"committed records = %d, want 2",
 			len(client.committed),
 		)
 	}
 
 	if client.committed[0].Offset != 9 {
-		t.Fatalf(
-			"committed offset = %d, want 9",
+		t.Errorf(
+			"first committed offset = %d, want 9",
 			client.committed[0].Offset,
+		)
+	}
+
+	if client.committed[1].Offset != 10 {
+		t.Errorf(
+			"second committed offset = %d, want 10",
+			client.committed[1].Offset,
 		)
 	}
 
@@ -646,16 +686,18 @@ func TestRunRecoversDeferredEvent(t *testing.T) {
 	}
 
 	if offset.Offset != 10 {
-		t.Fatalf("reset offset = %d, want 10", offset.Offset)
+		t.Errorf("reset offset = %d, want 10", offset.Offset)
 	}
 
 	if offset.Epoch != 7 {
-		t.Fatalf("leader epoch = %d, want 7", offset.Epoch)
+		t.Errorf("leader epoch = %d, want 7", offset.Epoch)
 	}
 
 	expectedOrder := []string{
 		"commit",
 		"set-offsets",
+		"allow-rebalance",
+		"commit",
 		"allow-rebalance",
 	}
 
@@ -667,9 +709,9 @@ func TestRunRecoversDeferredEvent(t *testing.T) {
 		)
 	}
 
-	if client.allowCalls != 1 {
-		t.Fatalf(
-			"AllowRebalance() calls = %d, want 1",
+	if client.allowCalls != 2 {
+		t.Errorf(
+			"AllowRebalance() calls = %d, want 2",
 			client.allowCalls,
 		)
 	}
